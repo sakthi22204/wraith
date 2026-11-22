@@ -1,3 +1,4 @@
+/** @jest-environment node */
 import { POST } from '../src/app/api/investigations/route';
 import '@testing-library/jest-dom';
 

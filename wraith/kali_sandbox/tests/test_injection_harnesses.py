@@ -28,6 +28,8 @@ def harness(monkeypatch):
         OOB_CALLBACK_PORT=8091,
         OOB_DNS_PORT=0,
         OOB_MAX_WAIT_SECONDS=15.0,
+        INTERACTSH_SERVER_URL="",
+        INTERACTSH_AUTH_TOKEN="",
         SMTP_CAPTURE_HOST="127.0.0.1",
         SMTP_CAPTURE_PORT=0,
         SMTP_ALLOWED_RECIPIENT_DOMAINS=".invalid,corp.test",
@@ -39,6 +41,7 @@ def harness(monkeypatch):
     monkeypatch.setattr(harness_mod, "_oob_tokens", {})
     monkeypatch.setattr(harness_mod, "_oob_expiry", {})
     monkeypatch.setattr(harness_mod, "_dns_transport", None)
+    monkeypatch.setattr(harness_mod, "_interactsh_sessions", {})
     return harness_mod.InjectionHarnessServer()
 
 
@@ -305,6 +308,22 @@ class TestOOBProbe:
         for index in range(harness_mod.MAX_INTERACTIONS + 50):
             harness_mod._store_interaction(token, {"type": "http", "index": index})
         assert len(harness_mod._read_interactions(token)) <= harness_mod.MAX_INTERACTIONS
+
+    def test_interactsh_poll_is_correlated_and_redacted(self, harness, monkeypatch):
+        async def fake_session(server_url, auth_token=""):
+            return {"correlation_id": "cid123", "secret_key": "sek", "expires": 9999999999}
+
+        async def fake_poll(server_url, correlation_id, secret_key, auth_token=""):
+            return [{"protocol": "http", "raw-request": "GET /?token=secret HTTP/1.1", "remote-address": "1.2.3.4"}]
+
+        monkeypatch.setattr(harness_mod.settings, "INTERACTSH_SERVER_URL", "http://interactsh:8080")
+        monkeypatch.setattr(harness_mod, "_interactsh_session", fake_session)
+        monkeypatch.setattr(harness_mod, "_interactsh_poll", fake_poll)
+        result = asyncio.run(harness.oob_probe(target_url="http://juice_shop/", oob_wait_seconds=0))
+        assert result["status"] == "ok"
+        assert result["interactsh"]["correlation_id"] == "cid123"
+        assert any((i.get("type") == "http" or i.get("protocol") == "http") for i in result["interactions"])
+        assert "GET /?token=[REDACTED]" in str(result["interactions"])
 
 
 class TestSMTPCapture:

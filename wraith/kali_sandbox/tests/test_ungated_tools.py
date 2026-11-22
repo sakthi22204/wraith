@@ -34,6 +34,8 @@ TRAFFIC_SENDING_TOOLS = {
     "run_msf_module",
     "run_arjun",
     "run_dalfox",
+    "run_domscan",
+    "run_domdig",
     "run_corsy",
     "run_commix",
     "run_ghauri",
@@ -146,9 +148,9 @@ class TestDestinationResolution:
         so like sqlmap they report no port claim -- the authority the grant
         binds already carries the port, and the whole query string is what
         gets scope-checked and sent."""
-        url_tools = ("run_arjun", "run_dalfox", "run_corsy", "run_commix",
-                     "run_ghauri", "run_nikto", "run_xsstrike",
-                     "run_zap_baseline", "run_zap_active")
+        url_tools = ("run_arjun", "run_dalfox", "run_domscan", "run_domdig",
+                     "run_corsy", "run_commix", "run_ghauri", "run_nikto",
+                     "run_xsstrike", "run_zap_baseline", "run_zap_active")
         for tool in url_tools:
             targets, ports = _destination_of(tool, {"url": "http://juice_shop:3000/?id=1&x=2"})
             assert targets == ["http://juice_shop:3000/?id=1&x=2"], tool

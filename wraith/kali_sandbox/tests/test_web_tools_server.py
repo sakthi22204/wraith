@@ -18,10 +18,15 @@ import pytest
 from mcp_servers.common.base_server import BaseSecurityServer
 from mcp_servers.web_tools_server import (
     WebToolsServer,
+    dalfox_is_inconclusive,
+    dalfox_reached_verdict,
+    domdig_reached_verdict,
     parse_arjun,
     parse_commix,
     parse_corsy,
     parse_dalfox,
+    parse_domdig,
+    parse_domscan,
     parse_ghauri,
     parse_jwt_tool,
     parse_nikto,
@@ -124,6 +129,71 @@ class TestParsers:
     def test_dalfox_clean_run_has_no_findings(self):
         assert parse_dalfox("[I] no vulnerabilities\n") == []
 
+    def test_dalfox_v3_json_findings_are_extracted(self):
+        out = parse_dalfox(
+            '{"findings":[{"type":"reflected","param":"q"}],'
+            '"meta":{"findings_count":1}}'
+        )
+        assert len(out) == 1
+        assert '"type":"reflected"' in out[0]
+        assert '"param":"q"' in out[0]
+
+    def test_dalfox_v3_ansi_json_is_parsed(self):
+        out = parse_dalfox(
+            "\x1b[1;32m{\x1b[0m\"findings\":[],\"meta\":{\"findings_count\":0}}\x1b[0m"
+        )
+        assert out == []
+
+    def test_dalfox_v3_incomplete_json_is_inconclusive(self):
+        out = (
+            'SESSION LOST GET http://h/ — aborting\n'
+            '{"findings":[],"meta":{"failed_requests":0,"incomplete":true,'
+            '"target_summary":[{"error_code":"SESSION_LOST",'
+            '"status":"incomplete","target":"http://h/"}]}}'
+        )
+        assert dalfox_reached_verdict(out) is True
+        assert dalfox_is_inconclusive(out) is True
+        assert parse_dalfox(out) == []
+
+    def test_dalfox_clean_json_is_not_inconclusive(self):
+        out = '{"findings":[],"meta":{"failed_requests":0,"incomplete":false}}'
+        assert dalfox_is_inconclusive(out) is False
+
+    def test_domscan_returns_its_finding_lines(self):
+        out = parse_domscan(
+            "[+] No findings! :(\n"
+            "[!] No parameters to scan.\n"
+        )
+        assert out == []
+
+    def test_domscan_reports_marked_markers_and_ignores_noise(self):
+        out = parse_domscan(
+            "[*] Scanning URL\n"
+            "[!] No URL or hash parameters found\n"
+            "[+] Found redirect for Payload x to /login\n"
+            "[!] Possible XSS: marker WRAITH in #hash\n"
+            "[+] Summary: 1 finding\n"
+        )
+        assert out == ["[!] Possible XSS: marker WRAITH in #hash"]
+
+    def test_domscan_positive_summary_is_not_a_clean_run(self):
+        out = parse_domscan("[+] There were findings for 1 parameter(s)\n")
+        assert out == ["[+] There were findings for 1 parameter(s)"]
+
+    def test_domdig_reports_json_vulnerabilities(self):
+        out = parse_domdig(
+            '[{"type":"DOM_XSS","payload":"#x","confirmed":true}]'
+        )
+        assert len(out) == 1
+        assert '"type":"DOM_XSS"' in out[0]
+        assert '"confirmed":true' in out[0]
+
+    def test_domdig_clean_json_has_no_findings(self):
+        assert parse_domdig("[]\n") == []
+
+    def test_domdig_non_json_output_reaches_no_verdict(self):
+        assert domdig_reached_verdict("Terminating...\n") is False
+
     def test_corsy_surfaces_acao_headers(self):
         out = parse_corsy(
             "Request Header Origin: http://evil\n"
@@ -204,6 +274,8 @@ async def test_a_timeout_is_inconclusive_for_every_scanner(monkeypatch):
     for name, body in (
         ("run_arjun", {"url": "https://h/"}),
         ("run_dalfox", {"url": "https://h/"}),
+        ("run_domscan", {"url": "https://h/"}),
+        ("run_domdig", {"url": "https://h/"}),
         ("run_corsy", {"url": "https://h/"}),
         ("run_commix", {"url": "https://h/"}),
         ("run_ghauri", {"url": "https://h/"}),
@@ -324,3 +396,96 @@ async def test_ghauri_bailing_before_testing_is_inconclusive(monkeypatch):
     })
     res = await _tool(srv, "run_ghauri")(url="https://h/?q=1")
     assert res.inconclusive is False
+
+
+@pytest.mark.asyncio
+async def test_dalfox_uses_json_output(monkeypatch):
+    srv = _server(monkeypatch)
+    seen = {}
+
+    async def _run_tool(cmd, timeout=None):
+        seen["cmd"] = cmd
+        return {
+            "stdout": '{"findings":[],"meta":{"findings_count":0}}',
+            "stderr": "", "exit_code": 0, "success": True,
+        }
+
+    monkeypatch.setattr(srv, "run_tool", _run_tool)
+    res = await _tool(srv, "run_dalfox")(url="https://h/?q=1")
+
+    assert seen["cmd"] == [
+        "dalfox", "scan", "https://h/?q=1", "--format", "json", "--no-color",
+    ]
+    assert res.inconclusive is False
+
+
+@pytest.mark.asyncio
+async def test_dalfox_incomplete_json_is_inconclusive(monkeypatch):
+    srv = _server(monkeypatch)
+    _stub_run_tool(srv, monkeypatch, {
+        "stdout": (
+            "SESSION LOST GET https://h/ — aborting\n"
+            '{"findings":[],"meta":{"failed_requests":0,"incomplete":true,'
+            '"target_summary":[{"error_code":"SESSION_LOST",'
+            '"status":"incomplete","target":"https://h/"}]}}'
+        ),
+        "stderr": "", "exit_code": 0, "success": True,
+    })
+    res = await _tool(srv, "run_dalfox")(url="https://h/?q=1")
+    assert res.findings == []
+    assert res.inconclusive is True
+
+
+@pytest.mark.asyncio
+async def test_dom_tools_use_pinned_payload_argv(monkeypatch):
+    srv = _server(monkeypatch)
+    seen = {}
+
+    async def _run_tool(cmd, timeout=None):
+        seen[cmd[1] if cmd[0] == "node" else cmd[0]] = cmd
+        return {
+            "stdout": "[]", "stderr": "", "exit_code": 0, "success": True,
+        }
+
+    monkeypatch.setattr(srv, "run_tool", _run_tool)
+    await _tool(srv, "run_domscan")(url="https://h/#q")
+    await _tool(srv, "run_domdig")(url="https://h/#q")
+
+    assert seen["/opt/domscan/scan.js"] == [
+        "node", "/opt/domscan/scan.js", "https://h/#q", "--headless",
+        "--nosandbox", "--guessParameters",
+    ]
+    assert seen["/opt/domdig/domdig.js"] == [
+        "node", "/opt/domdig/domdig.js", "https://h/#q", "-J", "-q", "-x", "5",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_dom_scan_verdicts_are_tri_state(monkeypatch):
+    srv = _server(monkeypatch)
+    _stub_run_tool(srv, monkeypatch, {
+        "stdout": "[*] Loading browser\n", "stderr": "", "exit_code": 0,
+        "success": True,
+    })
+    res = await _tool(srv, "run_domscan")(url="https://h/#q")
+    assert res.inconclusive is True
+
+    _stub_run_tool(srv, monkeypatch, {
+        "stdout": "[+] No findings! :(\n", "stderr": "", "exit_code": 0,
+        "success": True,
+    })
+    res = await _tool(srv, "run_domscan")(url="https://h/#q")
+    assert res.inconclusive is False
+    assert res.findings == []
+
+
+@pytest.mark.asyncio
+async def test_domdig_non_json_output_is_inconclusive(monkeypatch):
+    srv = _server(monkeypatch)
+    _stub_run_tool(srv, monkeypatch, {
+        "stdout": "Terminating...\n", "stderr": "", "exit_code": 1,
+        "success": False,
+    })
+    res = await _tool(srv, "run_domdig")(url="https://h/#q")
+    assert res.findings == []
+    assert res.inconclusive is True

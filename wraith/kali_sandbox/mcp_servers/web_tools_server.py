@@ -15,14 +15,17 @@ never consulted for the negative direction, for the same reason sqlmap's is
 not -- a tool can exit non-zero while still printing a complete clean result.
 """
 
+import json
 import re
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 from .common.base_server import BaseSecurityServer
 from .common.parsers import ScannerResult
 
 ARJUN_TIMEOUT_SECONDS = 300
 DALFOX_TIMEOUT_SECONDS = 300
+DOMDIG_TIMEOUT_SECONDS = 300
+DOMSCAN_TIMEOUT_SECONDS = 300
 CORSY_TIMEOUT_SECONDS = 180
 COMMIX_TIMEOUT_SECONDS = 300
 GHAURI_TIMEOUT_SECONDS = 600
@@ -33,6 +36,8 @@ XSSTRIKE_TIMEOUT_SECONDS = 240
 # Paths of the git-installed tools. Apt-installed tools (arjun, dalfox, commix,
 # nikto, xsstrike) are on PATH.
 CORSY_SCRIPT = "/opt/Corsy/corsy.py"
+DOMDIG_SCRIPT = "/opt/domdig/domdig.js"
+DOMSCAN_SCRIPT = "/opt/domscan/scan.js"
 JWT_SCRIPT = "/opt/jwt_tool/jwt_tool.py"
 
 
@@ -40,6 +45,41 @@ JWT_SCRIPT = "/opt/jwt_tool/jwt_tool.py"
 # Each takes the merged stdout+stderr of a completed run and returns the lines
 # the scanner itself marked as findings. Kept module-level so the tri-state
 # contract is unit-testable without spawning a scanner.
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _clean_output(text: str) -> str:
+    return _ANSI_ESCAPE_RE.sub("", text or "")
+
+
+def _decode_json(text: str):
+    cleaned = _clean_output(text)
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"[{[]", cleaned):
+        try:
+            value, _ = decoder.raw_decode(cleaned[match.start():])
+            return value
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+def _finding_text(item) -> str:
+    if isinstance(item, dict):
+        return json.dumps(item, sort_keys=True, separators=(",", ":"))
+    return str(item)
+
+
+def _finding_list(value) -> List[str]:
+    if isinstance(value, list):
+        return [_finding_text(item) for item in value]
+    if isinstance(value, dict):
+        for key in ("findings", "vulnerabilities", "vulns", "results"):
+            if isinstance(value.get(key), list):
+                return [_finding_text(item) for item in value[key]]
+    return []
+
 
 def parse_arjun(combined: str) -> List[str]:
     """Arjun's parameter conclusions.
@@ -67,12 +107,120 @@ def parse_arjun(combined: str) -> List[str]:
     return findings
 
 
+DALFOX_LEGACY_VERDICT_MARKERS = ("[P]", "[K]", "[C]")
+DALFOX_VERDICT_MARKERS = (
+    '"findings"', '"findings_count"', '"meta"', '"target_summary"',
+) + DALFOX_LEGACY_VERDICT_MARKERS
+DALFOX_INCONCLUSIVE_VALUES = {
+    "aborted", "error", "failed", "incomplete", "session_lost", "skipped",
+    "timeout", "timed_out",
+}
+
+
+def _nested_values(value):
+    if isinstance(value, dict):
+        for nested in value.values():
+            yield from _nested_values(nested)
+    elif isinstance(value, list):
+        for nested in value:
+            yield from _nested_values(nested)
+    else:
+        yield value
+
+
+def dalfox_reached_verdict(combined: str) -> bool:
+    data = _decode_json(combined)
+    if isinstance(data, dict):
+        return any(key in data for key in (
+            "findings", "meta", "target_summary", "targets"))
+    if isinstance(data, list):
+        return True
+    cleaned = _clean_output(combined)
+    return any(marker in cleaned for marker in DALFOX_LEGACY_VERDICT_MARKERS)
+
+
+def dalfox_is_inconclusive(combined: str) -> bool:
+    data = _decode_json(combined)
+    if isinstance(data, dict):
+        if data.get("incomplete") is True:
+            return True
+        meta = data.get("meta")
+        if isinstance(meta, dict):
+            if meta.get("incomplete") is True:
+                return True
+            try:
+                if int(meta.get("failed_requests") or 0) > 0:
+                    return True
+            except (TypeError, ValueError):
+                pass
+        for value in _nested_values(data):
+            if (isinstance(value, str)
+                    and value.strip().lower() in DALFOX_INCONCLUSIVE_VALUES):
+                return True
+        return False
+    cleaned = _clean_output(combined).lower()
+    return any(term in cleaned for term in (
+        "[e]", "error", "failed", "incomplete", "skipped", "timeout",
+        "aborted", "session lost"))
+
+
 def parse_dalfox(combined: str) -> List[str]:
-    """Dalfox prints each PoC/verdict line with `[P]`/`[K]`/`[C]`/`[!]`."""
+    data = _decode_json(combined)
+    if isinstance(data, dict) and "findings" in data:
+        return _finding_list(data["findings"])
+    if isinstance(data, list):
+        return _finding_list(data)
+    cleaned = _clean_output(combined)
     return [
-        line.strip() for line in combined.splitlines()
+        line.strip() for line in cleaned.splitlines()
         if re.match(r"^\[[PKC!]\]", line.strip())
     ]
+
+
+DOMSCAN_IGNORE_MARKERS = (
+    "[!] No URL or hash parameters found",
+    "[!] No parameters to scan.",
+    "[+] Found redirect",
+)
+DOMSCAN_FINDING_MARKERS = (
+    "[!] Possible XSS:",
+    "[!] Marker was reflected",
+    "[!] Found marker",
+    "[!] New Console Message",
+)
+DOMSCAN_CLEAN_MARKERS = ("[+] No findings! :(",)
+DOMSCAN_SUMMARY_MARKER = "[+] There were findings for"
+DOMSCAN_VERDICT_MARKERS = DOMSCAN_CLEAN_MARKERS + DOMSCAN_FINDING_MARKERS + (
+    DOMSCAN_SUMMARY_MARKER,
+)
+
+
+def parse_domscan(combined: str) -> List[str]:
+    findings: List[str] = []
+    summary = ""
+    for line in _clean_output(combined).splitlines():
+        stripped = line.strip()
+        if any(marker in stripped for marker in DOMSCAN_IGNORE_MARKERS):
+            continue
+        if DOMSCAN_SUMMARY_MARKER in stripped:
+            summary = stripped
+            continue
+        if any(marker in stripped for marker in DOMSCAN_FINDING_MARKERS):
+            findings.append(stripped)
+    if summary and not findings:
+        findings.append(summary)
+    return findings
+
+
+DOMDIG_VERDICT_MARKERS = ("[]", '"type"', '"payload"', '"confirmed"')
+
+
+def domdig_reached_verdict(combined: str) -> bool:
+    return _decode_json(combined) is not None
+
+
+def parse_domdig(combined: str) -> List[str]:
+    return _finding_list(_decode_json(combined))
 
 
 _CORSY_HEADER_RE = re.compile(
@@ -181,7 +329,9 @@ class WebToolsServer(BaseSecurityServer):
         self.setup_tools()
 
     async def _scan(self, tool: str, target: str, cmd: List[str],
-                    timeout: int, parser, verdict: Optional[Tuple[str, ...]] = None
+                    timeout: int, parser, verdict: Optional[Tuple[str, ...]] = None,
+                    verdict_parser: Optional[Callable[[str], bool]] = None,
+                    inconclusive_parser: Optional[Callable[[str], bool]] = None
                     ) -> ScannerResult:
         """Run a scanner and turn its output into findings.
 
@@ -206,11 +356,17 @@ class WebToolsServer(BaseSecurityServer):
                 ),
             )
         findings = parser(combined)
-        reached_verdict = (verdict is None
-                           or any(marker in combined for marker in verdict))
+        if verdict_parser is not None:
+            reached_verdict = verdict_parser(combined)
+        else:
+            reached_verdict = (verdict is None
+                               or any(marker in combined for marker in verdict))
+        scan_inconclusive = (inconclusive_parser(combined)
+                             if inconclusive_parser is not None else False)
         return ScannerResult(
             tool=tool, target=target, findings=findings,
-            inconclusive=not reached_verdict, raw_output=stdout,
+            inconclusive=scan_inconclusive or not reached_verdict,
+            raw_output=stdout,
         )
 
     def setup_tools(self):
@@ -244,8 +400,32 @@ class WebToolsServer(BaseSecurityServer):
             self.validate_url(url)
             return await self._scan(
                 "dalfox", url,
-                ["dalfox", "scan", url, "--no-color"],
-                DALFOX_TIMEOUT_SECONDS, parse_dalfox)
+                ["dalfox", "scan", url, "--format", "json", "--no-color"],
+                DALFOX_TIMEOUT_SECONDS, parse_dalfox,
+                verdict=DALFOX_VERDICT_MARKERS,
+                verdict_parser=dalfox_reached_verdict,
+                inconclusive_parser=dalfox_is_inconclusive)
+
+        @self.mcp.tool()
+        async def run_domscan(url: str, caller: Optional[str] = None) -> ScannerResult:
+            self.verify_caller("run_domscan", caller)
+            self.validate_url(url)
+            return await self._scan(
+                "domscan", url,
+                ["node", DOMSCAN_SCRIPT, url, "--headless", "--nosandbox",
+                 "--guessParameters"],
+                DOMSCAN_TIMEOUT_SECONDS, parse_domscan,
+                verdict=DOMSCAN_VERDICT_MARKERS)
+
+        @self.mcp.tool()
+        async def run_domdig(url: str, caller: Optional[str] = None) -> ScannerResult:
+            self.verify_caller("run_domdig", caller)
+            self.validate_url(url)
+            return await self._scan(
+                "domdig", url,
+                ["node", DOMDIG_SCRIPT, url, "-J", "-q", "-x", "5"],
+                DOMDIG_TIMEOUT_SECONDS, parse_domdig,
+                verdict_parser=domdig_reached_verdict)
 
         @self.mcp.tool()
         async def run_corsy(url: str, caller: Optional[str] = None) -> ScannerResult:

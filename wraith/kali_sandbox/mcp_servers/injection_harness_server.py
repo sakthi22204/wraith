@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import csv
 import io
 import os
@@ -7,7 +8,7 @@ import secrets
 import time
 from collections import deque
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urljoin
 
 import httpx
 from fastapi.responses import JSONResponse
@@ -38,6 +39,8 @@ _oob_memory: Dict[str, List[dict]] = {}
 _oob_expiry: Dict[str, float] = {}
 _dns_queries: deque = deque(maxlen=MAX_DNS_QUERIES)
 _dns_transport = None
+_interactsh_sessions: Dict[str, dict] = {}
+_interactsh_lock = asyncio.Lock()
 
 FORMULA_PREFIXES = ("=", "+", "@")
 _NUMERIC_NEGATIVE = re.compile(r"^-\d+(?:\.\d+)?$")
@@ -46,6 +49,19 @@ _NUMERIC_NEGATIVE = re.compile(r"^-\d+(?:\.\d+)?$")
 def _cap(value: str, limit: int = MAX_TEXT_CHARS) -> str:
     text = value if isinstance(value, str) else str(value or "")
     return text[:limit]
+
+
+def _redact_structure(value, limit: int = MAX_TEXT_CHARS):
+    if isinstance(value, dict):
+        return {str(k): _redact_structure(v, limit) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        items = [_redact_structure(v, limit) for v in value]
+        return type(value)(items)
+    if isinstance(value, bytes):
+        value = value.decode(errors="replace")
+    if isinstance(value, str):
+        return redact_text(_cap(value, limit))
+    return value
 
 
 def _redact_query(params) -> Dict[str, str]:
@@ -154,6 +170,65 @@ def dns_callback_hint(token: str) -> str:
     host = getattr(settings, "OOB_CALLBACK_HOST", "127.0.0.1")
     port = int(getattr(settings, "OOB_DNS_PORT", 5353) or 5353)
     return f"udp://{host}:{port}/{token}.oob.invalid"
+
+
+async def _interactsh_session(server_url: str, auth_token: str = "") -> dict:
+    base = (server_url or "").rstrip("/")
+    if not base:
+        return {}
+    async with _interactsh_lock:
+        cached = _interactsh_sessions.get(base)
+        if cached and cached.get("expires", 0) > _now():
+            return cached
+    headers = {"Content-Type": "application/json"}
+    if auth_token:
+        headers["Authorization"] = auth_token
+    try:
+        async with httpx.AsyncClient(timeout=10.0, verify=True) as client:
+            resp = await client.post(f"{base}/register", json={"public-key": "", "secret-key": "", "correlation-id": ""}, headers=headers)
+            if resp.status_code >= 400:
+                return {"error": f"interactsh register failed: {resp.status_code}"}
+            data = resp.json() if resp.content else {}
+    except Exception as exc:
+        return {"error": f"interactsh register error: {type(exc).__name__}"}
+    session = {
+        "server_url": base,
+        "correlation_id": str(data.get("correlation-id") or data.get("correlation_id") or ""),
+        "secret_key": str(data.get("secret-key") or data.get("secret_key") or ""),
+        "token": str(data.get("token") or ""),
+        "expires": _now() + 300,
+    }
+    async with _interactsh_lock:
+        _interactsh_sessions[base] = session
+    return session
+
+
+async def _interactsh_poll(server_url: str, correlation_id: str, secret_key: str, auth_token: str = "") -> List[dict]:
+    base = (server_url or "").rstrip("/")
+    if not base or not correlation_id or not secret_key:
+        return []
+    headers = {}
+    if auth_token:
+        headers["Authorization"] = auth_token
+    try:
+        async with httpx.AsyncClient(timeout=10.0, verify=True) as client:
+            resp = await client.get(f"{base}/poll", params={"id": correlation_id, "secret": secret_key}, headers=headers)
+            if resp.status_code >= 400:
+                return []
+            data = resp.json() if resp.content else {}
+    except Exception:
+        return []
+    items = data.get("data") or data.get("interactions") or []
+    out = []
+    for item in items:
+        if isinstance(item, str):
+            raw_text = redact_text(_cap(item, 2048))
+            out.append({"type": "interactsh", "raw": raw_text})
+        elif isinstance(item, dict):
+            redacted = _redact_structure(item)
+            redacted["type"] = redacted.get("protocol") or redacted.get("type") or "interactsh"
+            out.append(redacted)
+    return out
 
 
 class _DNSProtocol(asyncio.DatagramProtocol):
@@ -375,7 +450,56 @@ class InjectionHarnessServer(BaseSecurityServer):
                     return result
                 try:
                     page = await browser.new_page()
-                    page.on("console", _on_console)
+                    page_errors = []
+                    console_handlers = [_on_console]
+                    pageerror_handlers = [lambda exc: page_errors.append(_cap(str(exc), 1024))]
+                    orig_on = getattr(page, "on", None)
+
+                    def _dispatch_console(msg):
+                        for h in list(console_handlers):
+                            try:
+                                h(msg)
+                            except Exception:
+                                pass
+
+                    def _dispatch_pageerror(err):
+                        for h in list(pageerror_handlers):
+                            try:
+                                h(err)
+                            except Exception:
+                                pass
+
+                    def _on(event, handler):
+                        if event == "console":
+                            console_handlers.append(handler)
+                            try:
+                                setattr(page, "handler", _dispatch_console)
+                            except Exception:
+                                pass
+                            return handler
+                        if event == "pageerror":
+                            pageerror_handlers.append(handler)
+                            return handler
+                        if callable(orig_on):
+                            return orig_on(event, handler)
+                        return handler
+
+                    page.on = _on
+                    if callable(orig_on):
+                        try:
+                            orig_on("console", _dispatch_console)
+                        except Exception:
+                            pass
+                        try:
+                            orig_on("pageerror", _dispatch_pageerror)
+                        except Exception:
+                            pass
+                    # Support simple test doubles that expose a single handler slot.
+                    try:
+                        if hasattr(page, "handler"):
+                            page.handler = _dispatch_console
+                    except Exception:
+                        pass
                     if headers and hasattr(page, "set_extra_http_headers"):
                         await page.set_extra_http_headers({
                             str(k): str(v) for k, v in headers.items()
@@ -396,6 +520,12 @@ class InjectionHarnessServer(BaseSecurityServer):
                         f"__wraith_selector__{marker}__wraith_selector__"
                         if marker else ""
                     )
+                    screenshot_b64 = ""
+                    try:
+                        shot = await page.screenshot(type="png", full_page=False)
+                        screenshot_b64 = base64.b64encode(shot[:200000]).decode("ascii")
+                    except Exception:
+                        screenshot_b64 = ""
                     result = {
                         "body": redact_text(_cap(body or "")),
                         "console": [redact_text(line) for line in console],
@@ -406,6 +536,8 @@ class InjectionHarnessServer(BaseSecurityServer):
                             selector and selector_signal
                             and selector_signal in console_text
                         ),
+                        "page_errors": [redact_text(line) for line in page_errors[:20]],
+                        "screenshot_b64": screenshot_b64,
                         "status": "ok",
                         "url": redact_url(target),
                     }
@@ -420,6 +552,9 @@ class InjectionHarnessServer(BaseSecurityServer):
         token = secrets.token_urlsafe(12)
         _register_token(token)
         dns_error = await _ensure_dns_listener()
+        interactsh_server = str(getattr(settings, "INTERACTSH_SERVER_URL", "") or "").strip()
+        interactsh_auth = str(getattr(settings, "INTERACTSH_AUTH_TOKEN", "") or "").strip()
+        interactsh = await _interactsh_session(interactsh_server, interactsh_auth) if interactsh_server else {}
         try:
             configured_wait = float(
                 getattr(settings, "OOB_MAX_WAIT_SECONDS", 15.0) or 15.0
@@ -435,6 +570,11 @@ class InjectionHarnessServer(BaseSecurityServer):
         while _now() < deadline:
             await asyncio.sleep(min(0.1, max(0.0, deadline - _now())))
         interactions = _read_interactions(token)
+        if interactsh.get("correlation_id") and interactsh.get("secret_key"):
+            ext = await _interactsh_poll(interactsh_server, interactsh["correlation_id"], interactsh["secret_key"], interactsh_auth)
+            for item in ext:
+                _store_interaction(token, _redact_structure(item) if isinstance(item, dict) else {"type": "interactsh", "raw": redact_text(_cap(str(item), 2048))})
+            interactions = _read_interactions(token)
         result = {
             "interactions": interactions,
             "callback_url": callback_url(token),
@@ -443,6 +583,15 @@ class InjectionHarnessServer(BaseSecurityServer):
             "target_url": redact_url(str(target_url)) if target_url else "",
             "status": "ok",
         }
+        if interactsh.get("correlation_id"):
+            corr = interactsh.get("correlation_id")
+            result["interactsh"] = {
+                "server_url": redact_url(interactsh_server),
+                "correlation_id": corr,
+                "callback_hint": f"{corr}.<interactsh-domain>",
+            }
+        if interactsh.get("error"):
+            result["interactsh_error"] = interactsh["error"]
         if marker:
             result["marker"] = redact_text(_cap(str(marker), 512))
         if dns_error:

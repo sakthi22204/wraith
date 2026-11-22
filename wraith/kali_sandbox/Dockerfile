@@ -15,6 +15,9 @@ RUN apt-get update && apt-get install -y \
     metasploit-framework \
     curl \
     git \
+    nodejs \
+    npm \
+    build-essential \
     chromium \
     # Phase 1.9 scanner toolkit. All five ship in Kali; the other three
     # (jwt_tool, Corsy, ghauri) are not packaged there and are cloned below.
@@ -69,6 +72,31 @@ RUN for i in 1 2 3; do \
     && (test ! -f /opt/ghauri/requirements.txt \
         || pip3 install --no-cache-dir --break-system-packages -r /opt/ghauri/requirements.txt) \
     && pip3 install --no-cache-dir --break-system-packages /opt/ghauri
+
+RUN for i in 1 2 3; do \
+        rm -rf /opt/domscan \
+        && git init /opt/domscan \
+        && git -C /opt/domscan remote add origin https://github.com/lauritzh/domscan.git \
+        && git -C /opt/domscan fetch --depth 1 origin a7f7f8edf84f5dd3cfd5d7684555b41b40252f37 \
+        && git -C /opt/domscan checkout FETCH_HEAD \
+        && break \
+        || { [ "$i" -lt 3 ] && sleep 5 || exit 1; }; \
+    done \
+    && PUPPETEER_SKIP_DOWNLOAD=true npm --prefix /opt/domscan ci --legacy-peer-deps --no-audit --no-fund
+
+RUN for i in 1 2 3; do \
+        rm -rf /opt/domdig \
+        && git init /opt/domdig \
+        && git -C /opt/domdig remote add origin https://github.com/fcavallarin/domdig.git \
+        && git -C /opt/domdig fetch --depth 1 origin 8400a72c134e644fd74f632aa5c0dac526327163 \
+        && git -C /opt/domdig checkout FETCH_HEAD \
+        && break \
+        || { [ "$i" -lt 3 ] && sleep 5 || exit 1; }; \
+    done \
+    && PUPPETEER_SKIP_DOWNLOAD=true npm --prefix /opt/domdig ci --legacy-peer-deps --no-audit --no-fund \
+    && python3 -c "from pathlib import Path; p=Path('/opt/domdig/domdig.js'); s=p.read_text(); old='setTimeout(function(){'; assert old in s; p.write_text(s.replace(old, 'setTimeout(() => {', 1))"
+
+ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
 
 # Grant nmap the file capabilities it needs for SYN (raw-socket) scans. The
 # sandbox runs as the unprivileged `wraith` user, and Docker drops

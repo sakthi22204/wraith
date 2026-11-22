@@ -49,8 +49,8 @@ GATED_NETWORK_TOOLS = frozenset({
     "http_probe", "http_probe_diff", "http_probe_race", "http_probe_threshold",
     "http_probe_timing", "http_probe_smuggle", "http_probe_websocket_auth",
     "run_nmap_scan", "run_nuclei_scan", "run_sqlmap", "run_hydra", "run_msf_module",
-    "run_arjun", "run_dalfox", "run_corsy", "run_commix", "run_ghauri",
-    "run_jwt_tool", "run_nikto", "run_xsstrike",
+    "run_arjun", "run_dalfox", "run_domscan", "run_domdig", "run_corsy",
+    "run_commix", "run_ghauri", "run_jwt_tool", "run_nikto", "run_xsstrike",
     "run_zap_baseline", "run_zap_active",
 }) | INJECTION_HARNESS_TOOLS | NATIVE_HOST_TOOLS
 
@@ -113,9 +113,9 @@ def _destination_of(tool_name: str, body: dict) -> tuple[list[str], Optional[str
     elif tool_name == "run_sqlmap":
         if body.get("url"):
             targets.append(str(body["url"]))
-    elif tool_name in {"run_arjun", "run_dalfox", "run_corsy", "run_commix",
-                       "run_ghauri", "run_nikto", "run_xsstrike",
-                       "run_zap_baseline", "run_zap_active"}:
+    elif tool_name in {"run_arjun", "run_dalfox", "run_domscan", "run_domdig",
+                       "run_corsy", "run_commix", "run_ghauri", "run_nikto",
+                       "run_xsstrike", "run_zap_baseline", "run_zap_active"}:
         if body.get("url"):
             targets.append(str(body["url"]))
     elif tool_name == "run_jwt_tool":

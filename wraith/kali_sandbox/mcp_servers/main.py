@@ -234,6 +234,16 @@ async def run_dalfox(url: str):
     return unwrap_inner(await web_tools.mcp.call_tool("run_dalfox", {"url": url, "caller": caller}))
 
 @mcp.tool()
+async def run_domscan(url: str):
+    caller = get_caller()
+    return unwrap_inner(await web_tools.mcp.call_tool("run_domscan", {"url": url, "caller": caller}))
+
+@mcp.tool()
+async def run_domdig(url: str):
+    caller = get_caller()
+    return unwrap_inner(await web_tools.mcp.call_tool("run_domdig", {"url": url, "caller": caller}))
+
+@mcp.tool()
 async def run_corsy(url: str):
     """Check a target's CORS policy with Corsy (gated on scope + signed grant)."""
     caller = get_caller()

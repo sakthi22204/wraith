@@ -355,6 +355,11 @@ class TestToolScoping:
         with pytest.raises(GateError, match="may only authorise"):
             self._check(["run_dalfox"], "exploit_agent", "run_dalfox")
 
+    def test_agent_floor_refuses_dom_xss_payload_tools_even_if_claimed(self):
+        for tool in ("run_domscan", "run_domdig"):
+            with pytest.raises(GateError, match="may only authorise"):
+                self._check([tool], "exploit_agent", tool)
+
     def test_agent_read_only_tools_are_honoured(self):
         for tool in ("run_nmap_scan", "run_nuclei_scan", "run_arjun",
                      "run_corsy", "run_nikto"):

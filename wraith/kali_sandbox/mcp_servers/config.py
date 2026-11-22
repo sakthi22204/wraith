@@ -68,6 +68,8 @@ class Settings:
     OOB_CALLBACK_PORT: int = _env_int("OOB_CALLBACK_PORT", 8091)
     OOB_DNS_PORT: int = _env_int("OOB_DNS_PORT", 5353)
     OOB_MAX_WAIT_SECONDS: float = _env_float("OOB_MAX_WAIT_SECONDS", 15.0)
+    INTERACTSH_SERVER_URL: str = _env_value("INTERACTSH_SERVER_URL", "")
+    INTERACTSH_AUTH_TOKEN: str = _env_value("INTERACTSH_AUTH_TOKEN", "")
     SMTP_CAPTURE_HOST: str = _env_value("SMTP_CAPTURE_HOST", "127.0.0.1")
     SMTP_CAPTURE_PORT: int = _env_int("SMTP_CAPTURE_PORT", 0)
     SMTP_ALLOWED_RECIPIENT_DOMAINS: str = _env_value(

@@ -14,7 +14,7 @@ from .schema import (
     Service, ServiceCreate, Endpoint, EndpointCreate, Parameter, ParameterCreate,
     Finding, FindingCreate, FindingUpdate, CVE, CVECreate, Node, Link, GraphResponse,
     ValidationAttempt, ValidationAttemptCreate, require_validation_evidence,
-    enforce_evidence_sources,
+    enforce_evidence_sources, require_zero_day_evidence,
     FindingStatus, FalsePositivePattern, FalsePositivePatternCreate,
     ReconSession, AgentSession, Investigation, InvestigationCreate
 )
@@ -384,6 +384,10 @@ class Neo4jRepository:
         if error:
             raise ValueError(error)
 
+        zero_day_error = require_zero_day_evidence(merged)
+        if zero_day_error:
+            raise ValueError(zero_day_error)
+
         # Three-source rule: a validated status its source set cannot support is
         # corrected to UNCONFIRMED. Applied to the merged node so the source set
         # and the status are judged together, and only ever downgrades -- a
@@ -419,6 +423,10 @@ class Neo4jRepository:
         violation = require_validation_evidence(finding.model_dump())
         if violation:
             raise ValueError(violation)
+
+        zero_day_violation = require_zero_day_evidence(finding.model_dump())
+        if zero_day_violation:
+            raise ValueError(zero_day_violation)
 
         # Three-source rule at creation too, so a finding cannot be born
         # validated on a source set that cannot support it.

@@ -64,6 +64,30 @@ def is_confirmed(finding: Dict[str, Any]) -> bool:
     return bool(finding.get("poc_request")) and bool(finding.get("poc_response"))
 
 
+KNOWN_NOVELTY_STATUSES = {
+    "KNOWN_CVE",
+    "PUBLIC_WRITEUP_MATCH",
+    "PATCHED",
+    "DISPUTED",
+    "KNOWN_ISSUE",
+}
+
+
+def zero_day_claim_error(finding: Dict[str, Any]) -> Optional[str]:
+    if normalize_status(finding.get("zero_day_status")) != "ZERO_DAY_CONFIRMED":
+        return None
+    if not (finding.get("poc_request") and finding.get("poc_response")):
+        return "zero-day claim requires executed validation evidence"
+    if not is_confirmed(finding):
+        return "zero-day claim requires executed validation evidence"
+    novelty_status = normalize_status(finding.get("novelty_status"))
+    if novelty_status in KNOWN_NOVELTY_STATUSES:
+        return f"zero-day claim conflicts with novelty status {novelty_status}"
+    if not (finding.get("vendor_confirmed") or finding.get("cve_assigned")):
+        return "zero-day claim requires vendor confirmation or an assigned CVE"
+    return None
+
+
 _SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 _STAGE_RANK = {
     "EXPLOITABILITY_CONFIRMED": 4,
@@ -580,6 +604,9 @@ class ReportGenerator:
         # too, so this is the same test the executive summary uses.
         validation_state = "CONFIRMED" if is_confirmed(finding) else "UNVALIDATED"
         gaps = evidence_gaps(finding) if validation_state == "CONFIRMED" else []
+        zero_day_error = zero_day_claim_error(finding)
+        if zero_day_error:
+            gaps.append(zero_day_error)
         submittable = (
             validation_state == "CONFIRMED"
             and not gaps
@@ -704,7 +731,16 @@ class ReportGenerator:
             "tool": tool_name,
             "program": program_data.get("name", "Unknown Program") if program_data else "Unknown",
             "confidence": finding.get("confidence"),
-            "status": finding.get("status")
+            "status": finding.get("status"),
+            "discovery_mode": finding.get("discovery_mode"),
+            "discovery_method": finding.get("discovery_method"),
+            "novelty_status": finding.get("novelty_status"),
+            "zero_day_status": finding.get("zero_day_status"),
+            "public_match": finding.get("public_match"),
+            "root_cause_hash": finding.get("root_cause_hash"),
+            "affected_version": finding.get("affected_version"),
+            "affected_component": finding.get("affected_component"),
+            "cve_assigned": finding.get("cve_assigned"),
         }
 
         # 12. Structured Risk Rating

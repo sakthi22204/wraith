@@ -34,6 +34,36 @@ class FindingStatus(str, Enum):
                 return member
         return None
 
+DiscoveryMode = Literal["VALIDATION", "DISCOVERY"]
+
+NoveltyStatus = Literal[
+    "UNCHECKED",
+    "KNOWN_CVE",
+    "PUBLIC_WRITEUP_MATCH",
+    "NOVEL_CANDIDATE",
+    "VENDOR_CONFIRMED",
+    "CVE_ASSIGNED",
+    "PATCHED",
+    "DISPUTED",
+    "KNOWN_ISSUE",
+]
+
+ZeroDayStatus = Literal[
+    "UNCLASSIFIED",
+    "NOVEL_CANDIDATE",
+    "ZERO_DAY_CONFIRMED",
+    "KNOWN_ISSUE",
+    "VENDOR_CONFIRMED",
+]
+
+NON_ZERO_DAY_NOVELTY_STATUSES = frozenset({
+    "KNOWN_CVE",
+    "PUBLIC_WRITEUP_MATCH",
+    "PATCHED",
+    "DISPUTED",
+    "KNOWN_ISSUE",
+})
+
 # Base Models
 class ProgramBase(BaseModel):
     name: str
@@ -179,6 +209,19 @@ class FindingBase(BaseModel):
     # cannot support it is refused; see enforce_evidence_sources().
     evidence_sources: Optional[List[str]] = None
 
+    discovery_mode: DiscoveryMode = "VALIDATION"
+    novelty_status: NoveltyStatus = "UNCHECKED"
+    zero_day_status: ZeroDayStatus = "UNCLASSIFIED"
+    public_match: Optional[str] = None
+    root_cause_hash: Optional[str] = None
+    affected_version: Optional[str] = None
+    affected_component: Optional[str] = None
+    discovery_method: Optional[str] = None
+    chain_id: Optional[str] = None
+    vendor_confirmed: bool = False
+    cve_requested: bool = False
+    cve_assigned: Optional[str] = None
+
 
 class ValidationAttemptBase(BaseModel):
     """One executed validation exchange, stored verbatim as evidence."""
@@ -297,6 +340,20 @@ def enforce_evidence_sources(merged: dict) -> Optional[str]:
     return FindingStatus.UNCONFIRMED.value
 
 
+def require_zero_day_evidence(data: dict) -> Optional[str]:
+    if str(data.get("zero_day_status") or "UNCLASSIFIED").upper() != "ZERO_DAY_CONFIRMED":
+        return None
+    evidence_error = require_validation_evidence(data)
+    if evidence_error:
+        return f"zero-day claim rejected: {evidence_error}"
+    novelty_status = str(data.get("novelty_status") or "UNCHECKED").upper()
+    if novelty_status in NON_ZERO_DAY_NOVELTY_STATUSES:
+        return f"zero-day claim conflicts with novelty status {novelty_status}"
+    if not (data.get("vendor_confirmed") or data.get("cve_assigned")):
+        return "zero-day claim requires vendor_confirmed or cve_assigned"
+    return None
+
+
 class FindingCreate(FindingBase):
     discovered_at: datetime = Field(default_factory=datetime.utcnow)
     target_id: str
@@ -350,6 +407,18 @@ class FindingUpdate(BaseModel):
     remediation: Optional[str] = None
     probe_principal: Optional[str] = None
     evidence_sources: Optional[List[str]] = None
+    discovery_mode: Optional[DiscoveryMode] = None
+    novelty_status: Optional[NoveltyStatus] = None
+    zero_day_status: Optional[ZeroDayStatus] = None
+    public_match: Optional[str] = None
+    root_cause_hash: Optional[str] = None
+    affected_version: Optional[str] = None
+    affected_component: Optional[str] = None
+    discovery_method: Optional[str] = None
+    chain_id: Optional[str] = None
+    vendor_confirmed: Optional[bool] = None
+    cve_requested: Optional[bool] = None
+    cve_assigned: Optional[str] = None
 
 class FalsePositivePatternBase(BaseModel):
     vuln_type: str
