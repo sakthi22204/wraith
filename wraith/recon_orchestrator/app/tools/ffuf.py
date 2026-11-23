@@ -33,8 +33,8 @@ class FfufTool(ReconTool):
     def __init__(self):
         super().__init__(name="ffuf", image="ffuf/ffuf:latest")
 
-    def get_command(self, domain: str) -> List[str]:
-        return [
+    def get_command(self, domain: str, auth: Optional[dict] = None) -> List[str]:
+        cmd = [
             "-u", f"http://{domain}/FUZZ",
             "-w", "/wordlists/common.txt",
             "-json",
@@ -43,6 +43,12 @@ class FfufTool(ReconTool):
             # target's catch-all, not a discovered path.
             "-fs", "0",
         ]
+        for name, value in ((auth or {}).get("headers") or {}).items():
+            cmd.extend(["-H", f"{name}: {value}"])
+        cookies = (auth or {}).get("cookies") or {}
+        if cookies:
+            cmd.extend(["-H", "Cookie: " + "; ".join(f"{k}={v}" for k, v in cookies.items())])
+        return cmd
 
     def parse_output(self, output: str, domain: str = "") -> ToolResults:
         results = ToolResults()

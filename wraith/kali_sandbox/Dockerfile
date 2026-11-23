@@ -26,6 +26,8 @@ RUN apt-get update && apt-get install -y \
     xsstrike \
     arjun \
     dalfox \
+    ffuf \
+    feroxbuster \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

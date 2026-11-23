@@ -4,7 +4,7 @@ import ipaddress
 import re
 import uuid
 from datetime import datetime
-from typing import Dict, List
+from typing import Dict, List, Optional
 from urllib.parse import urlparse, urlsplit
 from fastapi import HTTPException
 from .schemas import ReconRequest, ReconSessionStatus, ToolStatus, ToolResults, HostResult
@@ -159,6 +159,7 @@ class ReconOrchestrator:
         # know another one is still running.
         self._target_locks: Dict[str, asyncio.Lock] = {}
         self._scanned_urls: Dict[str, set] = {}
+        self._auth: Dict[str, Optional[AuthConfig]] = {}
 
         # Passes that have been scheduled but have not started yet, keyed
         # `session:tool:target`. See the nuclei trigger: every tool that widens
@@ -294,13 +295,15 @@ class ReconOrchestrator:
                 queued_keys.add(tool_key)
 
         # Launch base tools and track wrapper tasks
+        auth_obj = self._auth.get(session_id)
+        recon_auth = auth_obj.dict() if hasattr(auth_obj, "dict") else auth_obj
         for domain in domains:
             domain_base_tools = [
                 tool for tool in base_tools
                 if session.tool_statuses[f"{tool.name}:{domain}"] != ToolStatus.SKIPPED
             ]
             for tool in domain_base_tools:
-                t = asyncio.create_task(self._run_tool(session_id, investigation_id, domain, tool))
+                t = asyncio.create_task(self._run_tool(session_id, investigation_id, domain, tool, auth=recon_auth))
 
                 async def wait_and_trigger(task, t_tool, d_domain):
                     try:
@@ -480,8 +483,12 @@ class ReconOrchestrator:
             run_kwargs = (
                 {"extra_urls_override": extra_urls} if extra_urls is not None else {}
             )
+            recon_auth = None
+            req = self.sessions.get(session_id).auth if session_id in self.sessions else None
+            if req:
+                recon_auth = req.dict() if hasattr(req, "dict") else req
             t = asyncio.create_task(
-                self._run_tool(session_id, investigation_id, domain, tool, **run_kwargs)
+                self._run_tool(session_id, investigation_id, domain, tool, auth=recon_auth, **run_kwargs)
             )
             try:
                 success = await t
@@ -752,7 +759,7 @@ class ReconOrchestrator:
                     running_tasks.append(task_launch)
 
     async def _run_tool(self, session_id: str, investigation_id: str, domain: str, tool,
-                        extra_urls_override=None):
+                        extra_urls_override=None, auth: Optional[dict] = None):
         run_key = f"{session_id}:{domain}"
         if getattr(tool, "serialize_per_target", False):
             # A scanner that fans out across every discovered URL is safe once and
@@ -773,11 +780,11 @@ class ReconOrchestrator:
             async with lock:
                 success, results = await self._run_tool_body(
                     session_id, investigation_id, domain, tool, run_key,
-                    extra_urls_override=extra_urls_override)
+                    extra_urls_override=extra_urls_override, auth=auth)
         else:
             success, results = await self._run_tool_body(
                 session_id, investigation_id, domain, tool, run_key,
-                extra_urls_override=extra_urls_override)
+                extra_urls_override=extra_urls_override, auth=auth)
 
         # The graph push happens here, not in the body: the merge into the
         # session's results has to stay inside the semaphore and the per-target
@@ -848,7 +855,7 @@ class ReconOrchestrator:
                 acc.findings.append(finding)
 
     async def _run_tool_body(self, session_id: str, investigation_id: str, domain: str, tool,
-                             run_key: str, extra_urls_override=None):
+                             run_key: str, extra_urls_override=None, auth: Optional[dict] = None):
         """Run one pass of ``tool``. Returns ``(success, results)``.
 
         ``results`` is what the caller should push to the graph (None when
@@ -916,16 +923,17 @@ class ReconOrchestrator:
                         # forced through even for a tool that does not
                         # ordinarily consume extra URLs.
                         results = await tool.run(
-                            domain, extra_urls=extra_urls_override, force_extra=True)
+                            domain, extra_urls=extra_urls_override, force_extra=True, auth=auth)
                     elif getattr(tool, "accepts_extra_urls", False):
                         results = await tool.run(
                             domain,
                             extra_urls=(self._known_urls(
                                             session_id, domain,
                                             self._explicit_authority(domain))
-                                        if extra_urls is None else extra_urls))
+                                        if extra_urls is None else extra_urls),
+                            auth=auth)
                     else:
-                        results = await tool.run(domain)
+                        results = await tool.run(domain, auth=auth)
 
                     # How the container exited decides what this attempt means.
                     # A deadline stop kept the partial output and will hit the
@@ -1527,6 +1535,7 @@ class ReconOrchestrator:
         # the conditional triggers, which key off _aggressive_allowed.
         self._aggressive_rules[session_id] = aggressive_patterns
         self._session_tools[session_id] = selected_tools
+        self._auth[session_id] = request.auth
 
         # Start background task with normalized domains
         asyncio.create_task(self.run_session(session_id, request.investigation_id, normalized_requested))

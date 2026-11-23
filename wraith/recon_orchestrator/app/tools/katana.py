@@ -1,5 +1,5 @@
 import json
-from typing import List
+from typing import List, Optional
 from .base import ReconTool, target_url, absolute_url, host_from_domain
 from .proxy import add_proxy_flags, add_user_agent_flag
 from ..schemas import ToolResults, EndpointResult
@@ -23,7 +23,7 @@ class KatanaTool(ReconTool):
     def __init__(self):
         super().__init__(name="katana", image="projectdiscovery/katana:latest")
 
-    def get_command(self, domain: str) -> List[str]:
+    def get_command(self, domain: str, auth: Optional[dict] = None) -> List[str]:
         # -u domain, -j for JSON output (katana uses -j not -json)
         # -crawl-duration bounds the run; -depth bounds how deep the crawl
         # descends (3: seed pages, their links, and one level past those --
@@ -31,16 +31,16 @@ class KatanaTool(ReconTool):
         # full-site mirror); -proxy routes egress through the intercepting
         # sidecar when enabled (Go tools resolve the single-label sidecar host
         # via extra_hosts).
-        return add_user_agent_flag(
-            add_proxy_flags(
-                ["-u", target_url(domain), "-j", "-silent",
-                 "-crawl-duration", self.crawl_duration,
-                 "-depth", "3",
-                 "-rate-limit", str(settings.RECON_REQUEST_RATE_LIMIT)],
-                "-proxy",
-            ),
-            "-H",
-        )
+        cmd = ["-u", target_url(domain), "-j", "-silent",
+               "-crawl-duration", self.crawl_duration,
+               "-depth", "3",
+               "-rate-limit", str(settings.RECON_REQUEST_RATE_LIMIT)]
+        for name, value in ((auth or {}).get("headers") or {}).items():
+            cmd.extend(["-H", f"{name}: {value}"])
+        cookies = (auth or {}).get("cookies") or {}
+        if cookies:
+            cmd.extend(["-H", "Cookie: " + "; ".join(f"{k}={v}" for k, v in cookies.items())])
+        return add_user_agent_flag(add_proxy_flags(cmd, "-proxy"), "-H")
 
     def parse_output(self, output: str, domain: str = "") -> ToolResults:
         results = ToolResults()

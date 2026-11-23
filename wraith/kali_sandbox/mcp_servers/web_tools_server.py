@@ -18,9 +18,22 @@ not -- a tool can exit non-zero while still printing a complete clean result.
 import json
 import re
 from typing import Callable, List, Optional, Tuple
-
 from .common.base_server import BaseSecurityServer
 from .common.parsers import ScannerResult
+from .common.redaction import redact_headers, REDACTED
+
+_SENSITIVE_OUT_RE = re.compile(r"(?i)(authorization|cookie|set-cookie|x-api-key|x-csrf-token|proxy-authorization|bearer\s+[a-z0-9._\-]+|password|secret|token|session)")
+
+
+def _redact_raw_output(text: Optional[str]) -> Optional[str]:
+    if not isinstance(text, str) or not text:
+        return text
+    redacted = re.sub(r"(?im)^(authorization|cookie|set-cookie|x-api-key|x-csrf-token|proxy-authorization):\s*.*$", r"\1: [REDACTED]", text)
+    redacted = re.sub(r"(?i)\b(bearer)\s+[A-Za-z0-9._\-]+", r"\1 [REDACTED]", redacted)
+    redacted = re.sub(r"(?i)\b(api[_-]?key|token|secret|password|passwd|session|csrf)[\"'=:\s]+[^\s,;\"']+", r"\1=[REDACTED]", redacted)
+    if len(redacted) > 8000:
+        redacted = redacted[:8000] + "...[TRUNCATED]"
+    return redacted
 
 ARJUN_TIMEOUT_SECONDS = 300
 DALFOX_TIMEOUT_SECONDS = 300
@@ -28,6 +41,8 @@ DOMDIG_TIMEOUT_SECONDS = 300
 DOMSCAN_TIMEOUT_SECONDS = 300
 CORSY_TIMEOUT_SECONDS = 180
 COMMIX_TIMEOUT_SECONDS = 300
+FFUF_TIMEOUT_SECONDS = 300
+FEROXBUSTER_TIMEOUT_SECONDS = 300
 GHAURI_TIMEOUT_SECONDS = 600
 JWT_TIMEOUT_SECONDS = 180
 NIKTO_TIMEOUT_SECONDS = 330
@@ -323,6 +338,65 @@ def parse_xsstrike(combined: str) -> List[str]:
     return [match.group(1).strip() for match in XSSTRIKE_FINDING_RE.finditer(combined)]
 
 
+def parse_ffuf(combined: str) -> List[str]:
+    findings = []
+    for line in combined.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        url = data.get("url") or data.get("input", {}).get("FUZZ")
+        status = data.get("status")
+        length = data.get("length")
+        words = data.get("words")
+        if not url:
+            continue
+        if isinstance(status, int) and status not in {200, 201, 204, 301, 302, 307, 401, 403, 405, 500}:
+            continue
+        findings.append(f"ffuf: status={status} length={length} words={words} url={url}")
+    # dedupe preserving order
+    seen = set()
+    uniq = []
+    for f in findings:
+        if f not in seen:
+            seen.add(f)
+            uniq.append(f)
+    return uniq
+
+
+def parse_feroxbuster(combined: str) -> List[str]:
+    findings = []
+    for line in combined.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError:
+            m = re.search(r"\b(200|201|204|301|302|307|401|403|405|500)\b\s+\S+\s+(https?://\S+)", line)
+            if m:
+                findings.append(f"feroxbuster: status={m.group(1)} url={m.group(2)}")
+            continue
+        if data.get("type") != "response":
+            continue
+        status = data.get("status")
+        url = data.get("url")
+        if isinstance(status, int) and status not in {200, 201, 204, 301, 302, 307, 401, 403, 405, 500}:
+            continue
+        if url:
+            findings.append(f"feroxbuster: status={status} url={url}")
+    seen = set()
+    uniq = []
+    for f in findings:
+        if f not in seen:
+            seen.add(f)
+            uniq.append(f)
+    return uniq
+
+
 class WebToolsServer(BaseSecurityServer):
     def __init__(self):
         super().__init__("Web Tools Server")
@@ -349,7 +423,7 @@ class WebToolsServer(BaseSecurityServer):
         if not stdout.strip():
             return ScannerResult(
                 tool=tool, target=target, findings=[], inconclusive=True,
-                raw_output=(
+                raw_output=_redact_raw_output(
                     res.get("error")
                     or res.get("stderr")
                     or f"{tool} produced no output, so it reached no verdict."
@@ -364,14 +438,14 @@ class WebToolsServer(BaseSecurityServer):
         scan_inconclusive = (inconclusive_parser(combined)
                              if inconclusive_parser is not None else False)
         return ScannerResult(
-            tool=tool, target=target, findings=findings,
+            tool=tool, target=target, findings=[_redact_raw_output(f) if isinstance(f,str) else f for f in findings],
             inconclusive=scan_inconclusive or not reached_verdict,
-            raw_output=stdout,
+            raw_output=_redact_raw_output(stdout),
         )
 
     def setup_tools(self):
         @self.mcp.tool()
-        async def run_arjun(url: str, caller: Optional[str] = None) -> ScannerResult:
+        async def run_arjun(url: str, headers: Optional[List[str]] = None, caller: Optional[str] = None) -> ScannerResult:
             """Discover URL/body parameters with Arjun.
 
             Arjun fuzzes parameter names against the target URL and reports the
@@ -381,14 +455,20 @@ class WebToolsServer(BaseSecurityServer):
             """
             self.verify_caller("run_arjun", caller)
             self.validate_url(url)
+            cmd = ["arjun", "-u", url]
+            if headers:
+                safe = [h for h in headers if h and "\n" not in h and "\r" not in h]
+                if safe:
+                    cmd.extend(["--headers", "\n".join(safe)])
             return await self._scan(
-                "arjun", url, ["arjun", "-u", url], ARJUN_TIMEOUT_SECONDS,
+                "arjun", url, cmd, ARJUN_TIMEOUT_SECONDS,
                 parse_arjun,
                 verdict=("Parameters found:", "Found parameters:",
                          "No parameters were discovered", "parameter detected:"))
 
         @self.mcp.tool()
-        async def run_dalfox(url: str, caller: Optional[str] = None) -> ScannerResult:
+        async def run_dalfox(url: str, headers: Optional[List[str]] = None, cookies: Optional[List[str]] = None,
+                             caller: Optional[str] = None) -> ScannerResult:
             """Scan a URL for XSS with Dalfox.
 
             Dalfox runs its XSS payload battery against the URL and reports each
@@ -398,37 +478,69 @@ class WebToolsServer(BaseSecurityServer):
             """
             self.verify_caller("run_dalfox", caller)
             self.validate_url(url)
+            cmd = ["dalfox", "scan", url, "--format", "json", "--no-color"]
+            for h in (headers or []):
+                if h and "\n" not in h and "\r" not in h:
+                    cmd.extend(["-H", h])
+            for c in (cookies or []):
+                if c and "\n" not in c and "\r" not in c:
+                    cmd.extend(["--cookies", c])
             return await self._scan(
-                "dalfox", url,
-                ["dalfox", "scan", url, "--format", "json", "--no-color"],
+                "dalfox", url, cmd,
                 DALFOX_TIMEOUT_SECONDS, parse_dalfox,
                 verdict=DALFOX_VERDICT_MARKERS,
                 verdict_parser=dalfox_reached_verdict,
                 inconclusive_parser=dalfox_is_inconclusive)
 
         @self.mcp.tool()
-        async def run_domscan(url: str, caller: Optional[str] = None) -> ScannerResult:
+        async def run_domscan(url: str, headers: Optional[List[str]] = None, caller: Optional[str] = None) -> ScannerResult:
             self.verify_caller("run_domscan", caller)
             self.validate_url(url)
+            cmd = ["node", DOMSCAN_SCRIPT, url, "--headless", "--nosandbox", "--guessParameters"]
+            cookie_pairs = []
+            for h in (headers or []):
+                if not h or ":" not in h or "\n" in h or "\r" in h:
+                    continue
+                name, value = h.split(":", 1)
+                if name.strip().lower() == "cookie":
+                    cookie_pairs.extend([p.strip() for p in value.split(";") if p.strip() and "=" in p])
+            for c in cookie_pairs:
+                cmd.extend(["-c", c])
+            non_cookie_headers = [h for h in (headers or []) if h and ":" in h and h.split(":",1)[0].strip().lower() != "cookie"]
+            if non_cookie_headers:
+                return ScannerResult(tool="domscan", target=url, findings=[], inconclusive=True,
+                                     raw_output="domscan supports cookie auth but not arbitrary HTTP headers; pass Cookie header or use browser probe")
             return await self._scan(
-                "domscan", url,
-                ["node", DOMSCAN_SCRIPT, url, "--headless", "--nosandbox",
-                 "--guessParameters"],
+                "domscan", url, cmd,
                 DOMSCAN_TIMEOUT_SECONDS, parse_domscan,
                 verdict=DOMSCAN_VERDICT_MARKERS)
 
         @self.mcp.tool()
-        async def run_domdig(url: str, caller: Optional[str] = None) -> ScannerResult:
+        async def run_domdig(url: str, headers: Optional[List[str]] = None, caller: Optional[str] = None) -> ScannerResult:
             self.verify_caller("run_domdig", caller)
             self.validate_url(url)
+            cmd = ["node", DOMDIG_SCRIPT, url, "-J", "-q", "-x", "5"]
+            for h in (headers or []):
+                if not h or ":" not in h or "\n" in h or "\r" in h:
+                    continue
+                name, value = h.split(":", 1)
+                n = name.strip().lower()
+                v = value.strip()
+                if not v:
+                    continue
+                if n == "cookie":
+                    for p in [x.strip() for x in v.split(";") if x.strip()]:
+                        if "=" in p:
+                            cmd.extend(["-c", p])
+                else:
+                    cmd.extend(["-E", f"{name.strip()}={v}"])
             return await self._scan(
-                "domdig", url,
-                ["node", DOMDIG_SCRIPT, url, "-J", "-q", "-x", "5"],
+                "domdig", url, cmd,
                 DOMDIG_TIMEOUT_SECONDS, parse_domdig,
                 verdict_parser=domdig_reached_verdict)
 
         @self.mcp.tool()
-        async def run_corsy(url: str, caller: Optional[str] = None) -> ScannerResult:
+        async def run_corsy(url: str, headers: Optional[List[str]] = None, caller: Optional[str] = None) -> ScannerResult:
             """Check a target's CORS policy with Corsy.
 
             The finding lines are the `Access-Control-Allow-Origin` /
@@ -438,13 +550,50 @@ class WebToolsServer(BaseSecurityServer):
             """
             self.verify_caller("run_corsy", caller)
             self.validate_url(url)
+            cmd = ["python3", CORSY_SCRIPT, "-u", url]
+            if headers:
+                safe = [h for h in headers if h and "\n" not in h and "\r" not in h]
+                if safe:
+                    cmd.extend(["--headers", json.dumps({h.split(":",1)[0].strip(): h.split(":",1)[1].strip() for h in safe if ":" in h})])
             return await self._scan(
-                "corsy", url, ["python3", CORSY_SCRIPT, "-u", url],
+                "corsy", url, cmd,
                 CORSY_TIMEOUT_SECONDS, parse_corsy)
+
+        @self.mcp.tool()
+        async def run_ffuf(url: str, wordlist: str = "/usr/share/seclists/Discovery/Web-Content/common.txt",
+                           headers: Optional[List[str]] = None, caller: Optional[str] = None) -> ScannerResult:
+            self.verify_caller("run_ffuf", caller)
+            self.validate_url(url)
+            if "FUZZ" not in url:
+                return ScannerResult(tool="ffuf", target=url, findings=[], inconclusive=True,
+                                     raw_output="ffuf requires FUZZ placeholder in url")
+            cmd = ["ffuf", "-u", url, "-w", wordlist, "-of", "json", "-s", "-mc", "200,201,204,301,302,307,401,403,405,500"]
+            for h in (headers or []):
+                if h and "\n" not in h and "\r" not in h:
+                    cmd.extend(["-H", h])
+            return await self._scan("ffuf", url, cmd, FFUF_TIMEOUT_SECONDS, parse_ffuf,
+                                    verdict=("results", "url", "status"))
+
+        @self.mcp.tool()
+        async def run_feroxbuster(url: str, wordlist: str = "/usr/share/seclists/Discovery/Web-Content/common.txt",
+                                  headers: Optional[List[str]] = None, cookies: Optional[List[str]] = None,
+                                  caller: Optional[str] = None) -> ScannerResult:
+            self.verify_caller("run_feroxbuster", caller)
+            self.validate_url(url)
+            cmd = ["feroxbuster", "-u", url, "-w", wordlist, "--silent", "--json", "-k", "-n"]
+            for h in (headers or []):
+                if h and "\n" not in h and "\r" not in h:
+                    cmd.extend(["-H", h])
+            for c in (cookies or []):
+                if c and "\n" not in c and "\r" not in c:
+                    cmd.extend(["-b", c])
+            return await self._scan("feroxbuster", url, cmd, FEROXBUSTER_TIMEOUT_SECONDS, parse_feroxbuster,
+                                    verdict=("\"type\":\"response\"", "status", "url"))
 
         @self.mcp.tool()
         async def run_commix(url: str, param: Optional[str] = None,
                              method: str = "GET", data: Optional[str] = None,
+                             headers: Optional[List[str]] = None, cookie: Optional[str] = None,
                              caller: Optional[str] = None) -> ScannerResult:
             """Test a URL/parameter for OS command injection with Commix.
 
@@ -469,6 +618,11 @@ class WebToolsServer(BaseSecurityServer):
                 cmd.extend(["--method", method])
             if data:
                 cmd.extend(["--data", data])
+            for h in (headers or []):
+                if h and "\n" not in h and "\r" not in h:
+                    cmd.extend(["-H", h])
+            if cookie and "\n" not in cookie and "\r" not in cookie:
+                cmd.extend(["--cookie", cookie])
             return await self._scan(
                 "commix", url, cmd, COMMIX_TIMEOUT_SECONDS, parse_commix,
                 verdict=COMMIX_VULNERABLE_MARKERS + COMMIX_NOT_MARKERS)
@@ -476,6 +630,7 @@ class WebToolsServer(BaseSecurityServer):
         @self.mcp.tool()
         async def run_ghauri(url: str, param: Optional[str] = None,
                              method: str = "GET", data: Optional[str] = None,
+                             headers: Optional[List[str]] = None, cookie: Optional[str] = None,
                              caller: Optional[str] = None) -> ScannerResult:
             """Test a URL/parameter for SQL injection with Ghauri.
 
@@ -493,6 +648,11 @@ class WebToolsServer(BaseSecurityServer):
                 cmd.extend(["--method", method])
             if data:
                 cmd.extend(["--data", data])
+            for h in (headers or []):
+                if h and "\n" not in h and "\r" not in h:
+                    cmd.extend(["-H", h])
+            if cookie and "\n" not in cookie and "\r" not in cookie:
+                cmd.extend(["--cookie", cookie])
             return await self._scan(
                 "ghauri", url, cmd, GHAURI_TIMEOUT_SECONDS, parse_ghauri,
                 verdict=GHAURI_NOT_MARKERS + GHAURI_VULN_MARKERS)
@@ -530,7 +690,7 @@ class WebToolsServer(BaseSecurityServer):
                 "jwt_tool", target, cmd, JWT_TIMEOUT_SECONDS, parse_jwt_tool)
 
         @self.mcp.tool()
-        async def run_nikto(url: str, caller: Optional[str] = None) -> ScannerResult:
+        async def run_nikto(url: str, headers: Optional[List[str]] = None, caller: Optional[str] = None) -> ScannerResult:
             """Web server scan with Nikto.
 
             Returns every `+` observation line (server header, interesting
@@ -540,13 +700,16 @@ class WebToolsServer(BaseSecurityServer):
             """
             self.verify_caller("run_nikto", caller)
             self.validate_url(url)
-            return await self._scan(
-                "nikto", url,
-                ["nikto", "-h", url, "-nointeractive", "-maxtime", "300s"],
-                NIKTO_TIMEOUT_SECONDS, parse_nikto)
+            cmd = ["nikto", "-h", url, "-nointeractive", "-maxtime", "300s"]
+            for h in (headers or []):
+                if h and "\n" not in h and "\r" not in h and ":" in h:
+                    cmd.extend(["-Add-header", h])
+            return await self._scan("nikto", url, cmd, NIKTO_TIMEOUT_SECONDS, parse_nikto,
+                                    verdict=NIKTO_VERDICT_MARKERS)
 
         @self.mcp.tool()
         async def run_xsstrike(url: str, data: Optional[str] = None,
+                               headers: Optional[List[str]] = None,
                                caller: Optional[str] = None) -> ScannerResult:
             """Test a URL for reflected XSS with XSStrike.
 
@@ -560,6 +723,11 @@ class WebToolsServer(BaseSecurityServer):
             cmd = ["xsstrike", "-u", url, "--skip"]
             if data:
                 cmd.extend(["--data", data])
+            if headers:
+                safe = [h for h in headers if h and "\n" not in h and "\r" not in h]
+                if safe:
+                    cmd.extend(["--headers"])
+                    cmd.append("\n".join(safe))
             return await self._scan("xsstrike", url, cmd,
                                     XSSTRIKE_TIMEOUT_SECONDS, parse_xsstrike)
 

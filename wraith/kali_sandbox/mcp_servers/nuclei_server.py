@@ -18,7 +18,7 @@ class NucleiServer(BaseSecurityServer):
 
     def setup_tools(self):
         @self.mcp.tool()
-        async def run_nuclei_scan(target: str, category: str = "default", caller: Optional[str] = None) -> NucleiResult:
+        async def run_nuclei_scan(target: str, category: str = "default", headers: Optional[List[str]] = None, caller: Optional[str] = None) -> NucleiResult:
             """Run a Nuclei scan against a target.
 
             category must be one of: default (all http templates), cves,
@@ -34,6 +34,9 @@ class NucleiServer(BaseSecurityServer):
             # every match, reporting 0 findings on a known-vulnerable target. The same
             # scan with -dc returns its findings. Do not remove without re-verifying.
             cmd = ["nuclei", "-u", target, "-jsonl", "-silent", "-dc", "-c", "15", "-timeout", "5"]
+            for h in (headers or []):
+                if h and "\n" not in h and "\r" not in h:
+                    cmd.extend(["-H", h])
             if category != NucleiTemplateCategory.DEFAULT:
                 # Nuclei v3+ templates are organized under protocol dirs (e.g. http/cves).
                 category = category.value if hasattr(category, "value") else category

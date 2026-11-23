@@ -44,6 +44,8 @@ TRAFFIC_SENDING_TOOLS = {
     "run_xsstrike",
     "run_zap_baseline",
     "run_zap_active",
+    "run_ffuf",
+    "run_feroxbuster",
     "http_probe",
     "http_probe_diff",
     "http_probe_race",

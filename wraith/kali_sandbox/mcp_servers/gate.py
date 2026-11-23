@@ -115,7 +115,8 @@ def _destination_of(tool_name: str, body: dict) -> tuple[list[str], Optional[str
             targets.append(str(body["url"]))
     elif tool_name in {"run_arjun", "run_dalfox", "run_domscan", "run_domdig",
                        "run_corsy", "run_commix", "run_ghauri", "run_nikto",
-                       "run_xsstrike", "run_zap_baseline", "run_zap_active"}:
+                       "run_xsstrike", "run_zap_baseline", "run_zap_active",
+                       "run_ffuf", "run_feroxbuster"}:
         if body.get("url"):
             targets.append(str(body["url"]))
     elif tool_name == "run_jwt_tool":

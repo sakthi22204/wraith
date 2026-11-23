@@ -9,7 +9,7 @@ class HttpxProbeTool(ReconTool):
         # Using official image. Note: projectdiscovery/httpx
         super().__init__(name="httpx", image="projectdiscovery/httpx:latest")
 
-    def get_command(self, domain: str, extra_urls: Optional[List[str]] = None) -> List[str]:
+    def get_command(self, domain: str, extra_urls: Optional[List[str]] = None, auth: Optional[dict] = None) -> List[str]:
         # -u target(s), -json output, -silent. With a port batch the extra URLs
         # ARE the probe set -- the discovered port URLs, one comma-joined -u in
         # a single container instead of one container per port. Without them the
@@ -23,12 +23,10 @@ class HttpxProbeTool(ReconTool):
                     targets.append(url)
         else:
             targets = [target_url(domain)]
-        return add_user_agent_flag(
-            add_proxy_flags(
-                ["-u", ",".join(targets), "-json", "-silent"], "-http-proxy"
-            ),
-            "-H",
-        )
+        cmd = add_proxy_flags(["-u", ",".join(targets), "-json", "-silent"], "-http-proxy")
+        for name, value in ((auth or {}).get("headers") or {}).items():
+            cmd.extend(["-H", f"{name}: {value}"])
+        return add_user_agent_flag(cmd, "-H")
 
     def parse_output(self, output: str, domain: str = "") -> ToolResults:
         results = ToolResults()

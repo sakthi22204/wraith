@@ -30,7 +30,10 @@ class SQLMapServer(BaseSecurityServer):
 
     def setup_tools(self):
         @self.mcp.tool()
-        async def run_sqlmap(url: str, param: Optional[str] = None, method: str = "GET", data: Optional[str] = None, caller: Optional[str] = None) -> SQLMapResult:
+        async def run_sqlmap(url: str, param: Optional[str] = None, method: str = "GET", data: Optional[str] = None,
+                             headers: Optional[List[str]] = None, cookie: Optional[str] = None,
+                             csrf_token: Optional[str] = None, csrf_url: Optional[str] = None,
+                             caller: Optional[str] = None) -> SQLMapResult:
             """Run SQLMap against a target URL."""
             self.verify_caller("run_sqlmap", caller)
             # sqlmap takes a full URL, which legitimately carries a query string
@@ -47,6 +50,16 @@ class SQLMapServer(BaseSecurityServer):
                 cmd.extend(["--method", "POST"])
             if data:
                 cmd.extend(["--data", data])
+            for h in (headers or []):
+                if h and "\n" not in h and "\r" not in h:
+                    cmd.extend(["-H", h])
+            if cookie and "\n" not in cookie and "\r" not in cookie:
+                cmd.extend(["--cookie", cookie])
+            if csrf_token and "\n" not in csrf_token and "\r" not in csrf_token:
+                cmd.extend(["--csrf-token", csrf_token])
+            if csrf_url:
+                self.validate_url(csrf_url)
+                cmd.extend(["--csrf-url", csrf_url])
 
             res = await self.run_tool(cmd, timeout=SQLMAP_TIMEOUT_SECONDS)
             stdout = res["stdout"]

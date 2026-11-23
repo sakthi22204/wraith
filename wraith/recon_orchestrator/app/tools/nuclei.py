@@ -82,7 +82,7 @@ class NucleiTool(ReconTool):
     # route table from turning one trigger into thousands of scans.
     max_targets = 150
 
-    def get_command(self, domain: str, extra_urls: Optional[List[str]] = None) -> List[str]:
+    def get_command(self, domain: str, extra_urls: Optional[List[str]] = None, auth: Optional[dict] = None) -> List[str]:
         # -jsonl for parseable output, -duc to skip the template-update network
         # call (the image ships its templates; an update attempt in a container
         # with no route out just stalls), -no-color and -silent so stdout is only
@@ -91,7 +91,7 @@ class NucleiTool(ReconTool):
         # One comma-separated -u, verified to fan out across every URL in the
         # list. A -l target file would need a host path or volume mount, and the
         # broker allows neither, so file-based target lists are unavailable here.
-        return add_user_agent_flag(["-u", ",".join(targets)] + [
+        cmd = ["-u", ",".join(targets)] + [
             "-jsonl",
             "-silent",
             "-duc",
@@ -111,7 +111,13 @@ class NucleiTool(ReconTool):
             "-timeout", "10",
             "-retries", "1",
             "-max-time", self.max_time,
-        ], "-H")
+        ]
+        for name, value in ((auth or {}).get("headers") or {}).items():
+            cmd.extend(["-H", f"{name}: {value}"])
+        cookies = (auth or {}).get("cookies") or {}
+        if cookies:
+            cmd.extend(["-H", "Cookie: " + "; ".join(f"{k}={v}" for k, v in cookies.items())])
+        return add_user_agent_flag(cmd, "-H")
 
     def _targets(self, domain: str, extra_urls: Optional[List[str]]) -> List[str]:
         """The seed target plus discovered endpoints, deduped and capped.

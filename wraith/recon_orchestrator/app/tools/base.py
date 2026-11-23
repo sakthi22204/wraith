@@ -143,7 +143,7 @@ class ReconTool(ABC):
     # from the seed target. See run() for why this is opt-in.
     accepts_extra_urls: bool = False
 
-    def get_command(self, domain: str, extra_urls: Optional[List[str]] = None) -> List[str]:
+    def get_command(self, domain: str, extra_urls: Optional[List[str]] = None, auth: Optional[dict] = None) -> List[str]:
         raise NotImplementedError(
             f"{self.name} is an in-process tool and has no container command"
         )
@@ -151,13 +151,13 @@ class ReconTool(ABC):
     def parse_output(self, output: str, domain: str = "") -> ToolResults:
         raise NotImplementedError(f"{self.name} does not parse container output")
 
-    async def run_in_process(self, domain: str) -> ToolResults:
+    async def run_in_process(self, domain: str, auth: Optional[dict] = None) -> ToolResults:
         raise NotImplementedError(
             f"{self.name} declares no image but implements no in-process run"
         )
 
     async def run(self, domain: str, extra_urls: Optional[List[str]] = None,
-                  force_extra: bool = False) -> ToolResults:
+                  force_extra: bool = False, auth: Optional[dict] = None) -> ToolResults:
         """Run the tool. ``extra_urls`` are endpoints already discovered on
         ``domain`` that the tool may want to aim at individually.
 
@@ -168,15 +168,24 @@ class ReconTool(ABC):
         tool then consumes it without having to declare it for every run.
         """
         if self.image is None:
-            return await self.run_in_process(domain)
+            try:
+                return await self.run_in_process(domain, auth=auth)
+            except TypeError:
+                return await self.run_in_process(domain)
         # Only a tool that opted in (or was explicitly forced) is called with
         # the extra argument, and only when there is something to pass. Every
         # other tool's get_command is invoked exactly as before, so its
         # signature stays get_command(domain).
-        if extra_urls and (force_extra or self.accepts_extra_urls):
-            cmd = self.get_command(domain, extra_urls)
-        else:
-            cmd = self.get_command(domain)
+        try:
+            if extra_urls and (force_extra or self.accepts_extra_urls):
+                cmd = self.get_command(domain, extra_urls, auth=auth)
+            else:
+                cmd = self.get_command(domain, auth=auth)
+        except TypeError:
+            if extra_urls and (force_extra or self.accepts_extra_urls):
+                cmd = self.get_command(domain, extra_urls)
+            else:
+                cmd = self.get_command(domain)
         merged_hosts = {}
         eh = resolve_extra_hosts(domain)
         if eh:

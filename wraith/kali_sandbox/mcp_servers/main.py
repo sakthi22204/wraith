@@ -217,79 +217,92 @@ async def run_nuclei_scan(target: str, category: str = "default"):
     return unwrap_inner(await nuclei.mcp.call_tool("run_nuclei_scan", {"target": target, "category": category, "caller": caller}))
 
 @mcp.tool()
-async def run_sqlmap(url: str, param: str = None, method: str = "GET", data: str = None):
+async def run_sqlmap(url: str, param: str = None, method: str = "GET", data: str = None,
+                     headers: Optional[List[str]] = None, cookie: Optional[str] = None,
+                     csrf_token: Optional[str] = None, csrf_url: Optional[str] = None):
     caller = get_caller()
-    return unwrap_inner(await sqlmap.mcp.call_tool("run_sqlmap", {"url": url, "param": param, "method": method, "data": data, "caller": caller}))
+    return unwrap_inner(await sqlmap.mcp.call_tool("run_sqlmap", {
+        "url": url, "param": param, "method": method, "data": data,
+        "headers": headers, "cookie": cookie, "csrf_token": csrf_token, "csrf_url": csrf_url, "caller": caller,
+    }))
 
 @mcp.tool()
-async def run_arjun(url: str):
-    """Discover URL/body parameters with Arjun (gated on scope + signed grant)."""
+async def run_arjun(url: str, headers: Optional[List[str]] = None):
+    """Discover hidden URL/body parameters with Arjun (gated)."""
     caller = get_caller()
-    return unwrap_inner(await web_tools.mcp.call_tool("run_arjun", {"url": url, "caller": caller}))
+    return unwrap_inner(await web_tools.mcp.call_tool("run_arjun", {"url": url, "headers": headers, "caller": caller}))
 
 @mcp.tool()
-async def run_dalfox(url: str):
-    """Scan a URL for XSS with Dalfox (gated on scope + signed grant)."""
+async def run_dalfox(url: str, headers: Optional[List[str]] = None, cookies: Optional[List[str]] = None):
+    """Scan a URL for XSS with Dalfox (gated)."""
     caller = get_caller()
-    return unwrap_inner(await web_tools.mcp.call_tool("run_dalfox", {"url": url, "caller": caller}))
+    return unwrap_inner(await web_tools.mcp.call_tool("run_dalfox", {"url": url, "headers": headers, "cookies": cookies, "caller": caller}))
 
 @mcp.tool()
-async def run_domscan(url: str):
+async def run_domscan(url: str, headers: Optional[List[str]] = None):
     caller = get_caller()
-    return unwrap_inner(await web_tools.mcp.call_tool("run_domscan", {"url": url, "caller": caller}))
+    return unwrap_inner(await web_tools.mcp.call_tool("run_domscan", {"url": url, "headers": headers, "caller": caller}))
 
 @mcp.tool()
-async def run_domdig(url: str):
+async def run_domdig(url: str, headers: Optional[List[str]] = None):
     caller = get_caller()
-    return unwrap_inner(await web_tools.mcp.call_tool("run_domdig", {"url": url, "caller": caller}))
+    return unwrap_inner(await web_tools.mcp.call_tool("run_domdig", {"url": url, "headers": headers, "caller": caller}))
 
 @mcp.tool()
-async def run_corsy(url: str):
-    """Check a target's CORS policy with Corsy (gated on scope + signed grant)."""
+async def run_corsy(url: str, headers: Optional[List[str]] = None):
+    """Check the target's CORS policy with Corsy (gated)."""
     caller = get_caller()
-    return unwrap_inner(await web_tools.mcp.call_tool("run_corsy", {"url": url, "caller": caller}))
+    return unwrap_inner(await web_tools.mcp.call_tool("run_corsy", {"url": url, "headers": headers, "caller": caller}))
 
 @mcp.tool()
-async def run_commix(url: str, param: str = None, method: str = "GET", data: str = None):
+async def run_ffuf(url: str, wordlist: str = "/usr/share/seclists/Discovery/Web-Content/common.txt", headers: Optional[List[str]] = None):
+    """Run ffuf content discovery (gated)."""
+    caller = get_caller()
+    return unwrap_inner(await web_tools.mcp.call_tool("run_ffuf", {"url": url, "wordlist": wordlist, "headers": headers, "caller": caller}))
+
+@mcp.tool()
+async def run_feroxbuster(url: str, wordlist: str = "/usr/share/seclists/Discovery/Web-Content/common.txt", headers: Optional[List[str]] = None, cookies: Optional[List[str]] = None):
+    """Run feroxbuster content discovery (gated)."""
+    caller = get_caller()
+    return unwrap_inner(await web_tools.mcp.call_tool("run_feroxbuster", {"url": url, "wordlist": wordlist, "headers": headers, "cookies": cookies, "caller": caller}))
+
+@mcp.tool()
+async def run_commix(url: str, param: str = None, method: str = "GET", data: str = None,
+                     headers: Optional[List[str]] = None, cookie: Optional[str] = None):
     """Test a URL/parameter for OS command injection with Commix (gated)."""
     caller = get_caller()
-    return unwrap_inner(await web_tools.mcp.call_tool("run_commix", {"url": url, "param": param, "method": method, "data": data, "caller": caller}))
+    return unwrap_inner(await web_tools.mcp.call_tool("run_commix", {"url": url, "param": param, "method": method, "data": data, "headers": headers, "cookie": cookie, "caller": caller}))
 
 @mcp.tool()
-async def run_ghauri(url: str, param: str = None, method: str = "GET", data: str = None):
+async def run_ghauri(url: str, param: str = None, method: str = "GET", data: str = None,
+                     headers: Optional[List[str]] = None, cookie: Optional[str] = None):
     """Test a URL/parameter for SQL injection with Ghauri (gated)."""
     caller = get_caller()
-    return unwrap_inner(await web_tools.mcp.call_tool("run_ghauri", {"url": url, "param": param, "method": method, "data": data, "caller": caller}))
+    return unwrap_inner(await web_tools.mcp.call_tool("run_ghauri", {"url": url, "param": param, "method": method, "data": data, "headers": headers, "cookie": cookie, "caller": caller}))
 
 @mcp.tool()
-async def run_jwt_tool(token: str, target: str, mode: str = "alg", pubkey: str = None):
-    """Decode a JWT and test its algorithm handling against `target` (gated)."""
-    caller = get_caller()
-    return unwrap_inner(await web_tools.mcp.call_tool("run_jwt_tool", {"token": token, "target": target, "mode": mode, "pubkey": pubkey, "caller": caller}))
-
-@mcp.tool()
-async def run_nikto(url: str):
+async def run_nikto(url: str, headers: Optional[List[str]] = None):
     """Web server scan with Nikto (gated on scope + signed grant)."""
     caller = get_caller()
-    return unwrap_inner(await web_tools.mcp.call_tool("run_nikto", {"url": url, "caller": caller}))
+    return unwrap_inner(await web_tools.mcp.call_tool("run_nikto", {"url": url, "headers": headers, "caller": caller}))
 
 @mcp.tool()
-async def run_xsstrike(url: str, data: str = None):
+async def run_xsstrike(url: str, data: str = None, headers: Optional[List[str]] = None):
     """Test a URL for reflected XSS with XSStrike (gated on scope + signed grant)."""
     caller = get_caller()
-    return unwrap_inner(await web_tools.mcp.call_tool("run_xsstrike", {"url": url, "data": data, "caller": caller}))
+    return unwrap_inner(await web_tools.mcp.call_tool("run_xsstrike", {"url": url, "data": data, "headers": headers, "caller": caller}))
 
 @mcp.tool()
-async def run_zap_baseline(url: str):
+async def run_zap_baseline(url: str, headers: Optional[List[str]] = None):
     """Spider a URL and collect ZAP passive findings (gated on scope + grant)."""
     caller = get_caller()
-    return unwrap_inner(await zap.mcp.call_tool("run_zap_baseline", {"url": url, "caller": caller}))
+    return unwrap_inner(await zap.mcp.call_tool("run_zap_baseline", {"url": url, "headers": headers, "caller": caller}))
 
 @mcp.tool()
-async def run_zap_active(url: str):
+async def run_zap_active(url: str, headers: Optional[List[str]] = None):
     """Run ZAP's active scanner (gated; requires aggressive authorization)."""
     caller = get_caller()
-    return unwrap_inner(await zap.mcp.call_tool("run_zap_active", {"url": url, "caller": caller}))
+    return unwrap_inner(await zap.mcp.call_tool("run_zap_active", {"url": url, "headers": headers, "caller": caller}))
 
 @mcp.tool()
 async def run_hydra(target: str, service: str, user: str, pass_list: str):

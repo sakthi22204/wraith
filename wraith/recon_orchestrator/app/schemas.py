@@ -12,10 +12,18 @@ class ToolStatus(str, Enum):
     FAILED = "failed"
     RETRYING = "retrying"
 
+class AuthConfig(BaseModel):
+    headers: Dict[str, str] = Field(default_factory=dict)
+    cookies: Dict[str, str] = Field(default_factory=dict)
+    csrf_token_url: Optional[str] = None
+    csrf_token_field: Optional[str] = None
+    csrf_header_name: Optional[str] = None
+
 class ReconRequest(BaseModel):
     investigation_id: str = Field(..., validation_alias=AliasChoices("investigation_id", "program_id"))
     domains: List[str]
     tools: Optional[List[str]] = None
+    auth: Optional[AuthConfig] = None
 
 class HostResult(BaseModel):
     value: str

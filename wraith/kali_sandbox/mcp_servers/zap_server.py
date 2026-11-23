@@ -133,7 +133,7 @@ class ZapServer(BaseSecurityServer):
             findings.append(f"[{risk}] {name}{suffix}")
         return findings
 
-    async def _scan(self, url: str, active: bool) -> ZapResult:
+    async def _scan(self, url: str, active: bool, headers: Optional[List[str]] = None) -> ZapResult:
         self.validate_url(url)
         tool = "zap_active" if active else "zap_baseline"
         if not ZAP_API_KEY:
@@ -144,32 +144,37 @@ class ZapServer(BaseSecurityServer):
 
         scan_id = None
         component = "ascan" if active else "spider"
+        rule_ids: List[str] = []
         try:
             async with httpx.AsyncClient(timeout=60.0) as client:
-                version = (await self._get(client, "core", "view/version")).get("version")
-                spider_id = self._scan_id(await self._action(
-                    client, "spider", "action/scan", url=url, recurse="true"))
-                if not spider_id:
-                    raise ZapError("ZAP did not return a spider scan id")
-                await self._wait_for_status(client, "spider", spider_id)
+                try:
+                    version = (await self._get(client, "core", "view/version")).get("version")
+                    await self._seed_auth_headers(client, headers, rule_ids)
+                    spider_id = self._scan_id(await self._action(
+                        client, "spider", "action/scan", url=url, recurse="true"))
+                    if not spider_id:
+                        raise ZapError("ZAP did not return a spider scan id")
+                    await self._wait_for_status(client, "spider", spider_id)
 
-                if active:
-                    scan_id = self._scan_id(await self._action(
-                        client, "ascan", "action/scan", url=url,
-                        recurse="true", inScopeOnly="false"))
-                    if not scan_id:
-                        raise ZapError("ZAP did not return an active scan id")
-                    await self._wait_for_status(client, "ascan", scan_id)
-                else:
-                    await self._wait_for_passive(client)
+                    if active:
+                        scan_id = self._scan_id(await self._action(
+                            client, "ascan", "action/scan", url=url,
+                            recurse="true", inScopeOnly="false"))
+                        if not scan_id:
+                            raise ZapError("ZAP did not return an active scan id")
+                        await self._wait_for_status(client, "ascan", scan_id)
+                    else:
+                        await self._wait_for_passive(client)
 
-                alerts = await self._alerts(client, url)
-                raw = json.dumps({"zap_version": version, "active": active, "alerts": alerts},
-                                 indent=2)
-                return ZapResult(
-                    tool=tool, target=url, findings=self._finding_lines(alerts),
-                    inconclusive=False, raw_output=raw,
-                )
+                    alerts = await self._alerts(client, url)
+                    raw = json.dumps({"zap_version": version, "active": active, "alerts": alerts, "auth_headers_applied": bool(headers)},
+                                     indent=2)
+                    return ZapResult(
+                        tool=tool, target=url, findings=self._finding_lines(alerts),
+                        inconclusive=False, raw_output=raw,
+                    )
+                finally:
+                    await self._cleanup_auth_headers(client, rule_ids)
         except Exception as exc:
             if scan_id:
                 try:
@@ -182,9 +187,45 @@ class ZapServer(BaseSecurityServer):
                 raw_output=f"{type(exc).__name__}: {exc}",
             )
 
+    async def _seed_auth_headers(self, client: httpx.AsyncClient, headers: Optional[List[str]], rule_ids: List[str]) -> None:
+        if not headers:
+            return
+        # ZAP replacer is global; best-effort scoped by removing rules after scan.
+        for h in headers:
+            if ":" not in str(h):
+                continue
+            name, value = str(h).split(":", 1)
+            name = name.strip()
+            value = value.strip()
+            if not name or not value or "\n" in name or "\r" in name or "\n" in value or "\r" in value:
+                continue
+            desc = f"wraith-auth-{name.lower()}"
+            try:
+                # remove stale rule with same description if present
+                await self._action(client, "replacer", "action/removeRule", description=desc)
+            except Exception:
+                pass
+            try:
+                await self._action(
+                    client, "replacer", "action/addRule",
+                    description=desc,
+                    enabled="true", matchType="REQ_HEADER", matchRegex="false",
+                    matchString=name, replacement=value, initiators="",
+                )
+                rule_ids.append(desc)
+            except Exception:
+                continue
+
+    async def _cleanup_auth_headers(self, client: httpx.AsyncClient, rule_ids: List[str]) -> None:
+        for desc in rule_ids:
+            try:
+                await self._action(client, "replacer", "action/removeRule", description=desc)
+            except Exception:
+                pass
+
     def setup_tools(self):
         @self.mcp.tool()
-        async def run_zap_baseline(url: str, caller: Optional[str] = None) -> ZapResult:
+        async def run_zap_baseline(url: str, headers: Optional[List[str]] = None, caller: Optional[str] = None) -> ZapResult:
             """Spider a URL and collect ZAP's passive findings.
 
             Sends only ordinary requests and does not use attack payloads.
@@ -192,10 +233,10 @@ class ZapServer(BaseSecurityServer):
             evidence until independently validated.
             """
             self.verify_caller("run_zap_baseline", caller)
-            return await self._scan(url, active=False)
+            return await self._scan(url, active=False, headers=headers)
 
         @self.mcp.tool()
-        async def run_zap_active(url: str, caller: Optional[str] = None) -> ZapResult:
+        async def run_zap_active(url: str, headers: Optional[List[str]] = None, caller: Optional[str] = None) -> ZapResult:
             """Run ZAP's active scanner against a URL.
 
             Sends attack payloads, so the runner only dispatches this action
@@ -204,4 +245,4 @@ class ZapServer(BaseSecurityServer):
             independently validated.
             """
             self.verify_caller("run_zap_active", caller)
-            return await self._scan(url, active=True)
+            return await self._scan(url, active=True, headers=headers)

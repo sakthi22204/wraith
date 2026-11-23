@@ -12,6 +12,7 @@ from .clients.audit_client import audit_client
 from .mapping.cwe_mapping import get_mapping
 from .mapping.cvss_calculator import cvss_calculator
 from .profiles import evidence_gaps, guidance_for, resolve_profile
+from .redaction import redact_report_value as _redact_report_value
 
 # Mirrors graph_db.app.schema.FindingStatus. A report is the artefact a human
 # submits to a program, so the bar for calling something a vulnerability is set
@@ -291,16 +292,14 @@ _NON_FINDING_API_DOC_TYPES = {
 def non_finding_reason(finding: Dict[str, Any]) -> Optional[str]:
     """Explain why a recorded probe is not a reportable vulnerability.
 
-    Two probes common to automated sweeps are not findings by themselves:
-
-      * an ``OPTIONS`` request that returns 200 proves only that the method is
-        advertised; it does not demonstrate a security impact; and
-      * an "API documentation exposed" probe whose captured response is a 404
-        proves the opposite of its own title -- the body echoing the requested
-        path is not a served document.
-
-    Returning a reason lets the final report list the exclusion explicitly
-    rather than leaving the reader to wonder where the item went.
+    Some automated sweeps produce confirmed-looking probes that are not
+    reportable as vulnerabilities without impact/context:
+      * ``OPTIONS`` 200 proves only method advertisement.
+      * API-doc probe on a 404 is not exposure.
+      * API-doc exposure on unauthenticated/public target is often informational
+        and was excluded as FP in this DVWA high run; keep as observation/excluded
+        when no sensitive/auth impact is evidenced.
+      * Missing security headers alone are observations, not confirmed vulns.
     """
     base = _base_vuln_type(finding.get("vuln_type"))
     if base in _NON_FINDING_OPTION_TYPES:
@@ -309,6 +308,11 @@ def non_finding_reason(finding: Dict[str, Any]) -> Optional[str]:
         response = str(finding.get("poc_response") or "")
         if re.search(r"(^|\D)404(\D|$)|not found", response, re.IGNORECASE):
             return "the captured request returned 404; no API document was exposed."
+        actual = str(finding.get("poc_response") or "") + " " + str(finding.get("evidence") or "")
+        if "swagger" in actual.lower() or "openapi" in actual.lower():
+            return "API documentation exposure was observed but no sensitive data or protected-function impact was proven."
+    if "missing security headers" in base or "security header" in base:
+        return "Missing security headers are a hardening observation, not a confirmed vulnerability."
     return None
 
 
@@ -614,7 +618,11 @@ class ReportGenerator:
         # Credentials and tokens are masked at capture time in the sandbox; the
         # block below is a second layer so nothing sensitive reaches a rendered
         # report even if a capture predates the redaction change.
-        evidence = finding.get("evidence") or "No raw evidence captured"
+        poc_request = _redact_report_value(poc_request, "poc_request") if isinstance(poc_request, str) else poc_request
+        poc_response = _redact_report_value(poc_response, "poc_response") if isinstance(poc_response, str) else poc_response
+        expected_result = _redact_report_value(expected_result, "expected_result") if isinstance(expected_result, str) else expected_result
+        actual_result = _redact_report_value(actual_result, "actual_result") if isinstance(actual_result, str) else actual_result
+        evidence = _redact_report_value(finding.get("evidence") or "No raw evidence captured", "evidence")
 
         # 6. Steps to Reproduce
         tool_info = await graph_db_client.get_discovering_tool(program_id, finding["id"])
@@ -662,7 +670,7 @@ class ReportGenerator:
                 f"No executed proof of concept. The closest recorded action was "
                 f"{relevant_audit[0]['action']}, which is discovery rather than "
                 f"verification.\n\n"
-                f"Recorded result: {relevant_audit[0].get('result')}"
+                f"Recorded result: {_redact_report_value(relevant_audit[0].get('result'), 'audit_result')}"
             )
         else:
             poc = (

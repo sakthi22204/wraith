@@ -1,5 +1,6 @@
 import httpx
 from ..config import settings
+from ..redaction import redact_report_value
 
 class AuditClient:
     def __init__(self, base_url: str = settings.ACTIVE_EXPLOIT_RUNNER_URL):
@@ -12,8 +13,8 @@ class AuditClient:
                 response.raise_for_status()
                 entries = response.json()
                 if target:
-                    return [e for e in entries if e["target"] == target]
-                return entries
+                    entries = [e for e in entries if e["target"] == target]
+                return redact_report_value(entries, "audit_entries")
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.HTTPStatusError):
             return []
 

@@ -43,7 +43,9 @@ def parse_date(ts):
 
 # Primary Investigation Report routes
 @router.get("/reports/{investigation_id}/findings/{finding_id}", dependencies=[Depends(require_admin_token)])
-async def get_finding_report(investigation_id: str, finding_id: str, format: str = Query("markdown", pattern="^(markdown|pdf|html|json)$")):
+async def get_finding_report(investigation_id: str, finding_id: str, format: str = Query("markdown", pattern="^(markdown|md|pdf|html|json)$")):
+    if format == "md":
+        format = "markdown"
     finding = await graph_db_client.get_finding(investigation_id, finding_id)
 
     if not finding:
@@ -80,9 +82,11 @@ async def get_finding_report(investigation_id: str, finding_id: str, format: str
 @router.get("/reports/{investigation_id}", dependencies=[Depends(require_admin_token)])
 async def get_investigation_report(
     investigation_id: str,
-    format: str = Query("markdown", pattern="^(markdown|pdf|html|json)$"),
+    format: str = Query("markdown", pattern="^(markdown|md|pdf|html|json)$"),
     profile: str = Query("final", pattern="^(auto|bugcrowd|hackerone|redteam|final)$"),
 ):
+    if format == "md":
+        format = "markdown"
     report = await generator.generate_program_report(investigation_id, profile=profile)
     report_data = report.model_dump()
 
@@ -113,13 +117,17 @@ async def get_investigation_report(
 
 # Backwards compatible alias program endpoints
 @router.get("/reports/program/{program_id}/findings/{finding_id}", dependencies=[Depends(require_admin_token)])
-async def get_program_finding_report_alias(program_id: str, finding_id: str, format: str = Query("markdown", pattern="^(markdown|pdf|html|json)$")):
+async def get_program_finding_report_alias(program_id: str, finding_id: str, format: str = Query("markdown", pattern="^(markdown|md|pdf|html|json)$")):
+    if format == "md":
+        format = "markdown"
     return await get_finding_report(program_id, finding_id, format)
 
 @router.get("/reports/program/{program_id}", dependencies=[Depends(require_admin_token)])
 async def get_program_report_alias(
     program_id: str,
-    format: str = Query("markdown", pattern="^(markdown|pdf|html|json)$"),
+    format: str = Query("markdown", pattern="^(markdown|md|pdf|html|json)$"),
     profile: str = Query("final", pattern="^(auto|bugcrowd|hackerone|redteam|final)$"),
 ):
+    if format == "md":
+        format = "markdown"
     return await get_investigation_report(program_id, format, profile)
