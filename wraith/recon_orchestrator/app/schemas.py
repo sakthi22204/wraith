@@ -36,11 +36,19 @@ class PortResult(BaseModel):
     state: str
     source_tool: str
 
+class ParameterResult(BaseModel):
+    name: str
+    location: str = "query"
+    param_type: str = "text"
+    example_value: Optional[str] = None
+
+
 class EndpointResult(BaseModel):
     host: str
     url: str
     method: str
     source_tool: str
+    parameters: List[ParameterResult] = Field(default_factory=list)
 
 class FindingResult(BaseModel):
     """A vulnerability match a scanner reported at an endpoint.

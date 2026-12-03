@@ -46,6 +46,13 @@ TRAFFIC_SENDING_TOOLS = {
     "run_zap_active",
     "run_ffuf",
     "run_feroxbuster",
+    "run_schemathesis",
+    "run_graphql_cop",
+    "run_inql",
+    "run_clairvoyance",
+    "run_nosqlmap",
+    "run_testssl",
+    "run_sslyze",
     "http_probe",
     "http_probe_diff",
     "http_probe_race",
@@ -54,6 +61,8 @@ TRAFFIC_SENDING_TOOLS = {
     "http_probe_smuggle",
     "http_probe_websocket_auth",
     "browser_probe",
+    "clickjacking_probe",
+    "csrf_flow_probe",
     "oob_probe",
     "smtp_capture",
     "file_export_probe",
@@ -61,7 +70,7 @@ TRAFFIC_SENDING_TOOLS = {
     "native_host_probe",
 }
 
-INJECTION_URL_TOOLS = ("browser_probe", "file_export_probe", "raw_socket_probe")
+INJECTION_URL_TOOLS = ("browser_probe", "clickjacking_probe", "csrf_flow_probe", "file_export_probe", "raw_socket_probe")
 INJECTION_TARGET_TOOLS = ("oob_probe", "smtp_capture", "native_host_probe")
 
 
@@ -304,7 +313,7 @@ class TestGateRequestRoutesThroughEnforce:
         assert called["grant_token"] == "tok"
         assert any("juice_shop" in t for t in called["targets"])
 
-    def test_full_tool_access_skips_gate_for_injection_tools(self, monkeypatch):
+    def test_full_tool_access_does_not_skip_gate_for_injection_tools(self, monkeypatch):
         from types import SimpleNamespace
 
         import mcp_servers.main as main_mod
@@ -314,13 +323,16 @@ class TestGateRequestRoutesThroughEnforce:
         )
         called = []
         monkeypatch.setattr(
-            main_mod, "authorization_context", lambda **kw: called.append(kw)
+            main_mod, "authorization_context", lambda **kw: called.append(kw) or {"granted_host":"x","rules":[],"investigation_id":"i"}
         )
         main_mod.verify_caller("oob_probe", None)
+        from fastapi import HTTPException
         for tool in (*INJECTION_URL_TOOLS, *INJECTION_TARGET_TOOLS):
-            main_mod.gate_request(tool, {})
-            main_mod.gate_request(tool, {"target_url": "http://169.254.169.254/"})
-        assert called == []
+            try:
+                main_mod.gate_request(tool, {"target_url": "http://169.254.169.254/"})
+            except Exception:
+                pass
+        assert len(called) > 0
 
     def test_gate_refusal_becomes_the_gate_status(self, monkeypatch, settings_stub):
         from fastapi import HTTPException

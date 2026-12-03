@@ -1,3 +1,4 @@
+from .redaction import redact_detail
 import docker
 import asyncio
 import requests.exceptions
@@ -62,7 +63,7 @@ class DockerProxy:
             audit_log("CREATE", audit_image, True)
             return container_id
         except Exception as e:
-            audit_log("CREATE", spec.get("image", "unknown"), False, getattr(e, "detail", str(e)))
+            audit_log("CREATE", spec.get("image", "unknown"), False, redact_detail(getattr(e, "detail", str(e))))
             raise e
 
     async def wait_container(self, container_id: str, timeout: Optional[int] = None):
@@ -125,7 +126,7 @@ class DockerProxy:
             except docker.errors.NotFound:
                 return ""
             except docker.errors.APIError as e:
-                return f"Error fetching logs: {e}"
+                return f"Error fetching logs: {redact_detail(e)}"
             except requests.exceptions.ConnectionError:
                 return "Error fetching logs: Docker daemon connection lost"
         return await asyncio.to_thread(run)
@@ -138,7 +139,7 @@ class DockerProxy:
             except docker.errors.NotFound:
                 pass
             except docker.errors.APIError as e:
-                print(f"Error stopping container {container_id}: {e}")
+                print(f"Error stopping container {container_id}: {redact_detail(e)}")
             except requests.exceptions.ConnectionError:
                 print(f"Error stopping container {container_id}: Docker daemon connection lost")
         await asyncio.to_thread(run)
@@ -151,7 +152,7 @@ class DockerProxy:
             except docker.errors.NotFound:
                 pass
             except docker.errors.APIError as e:
-                print(f"Error removing container {container_id}: {e}")
+                print(f"Error removing container {container_id}: {redact_detail(e)}")
             except requests.exceptions.ConnectionError:
                 print(f"Error removing container {container_id}: Docker daemon connection lost")
         await asyncio.to_thread(run)

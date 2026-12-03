@@ -1,3 +1,4 @@
+from app.redaction import redact_detail
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Header, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
@@ -44,19 +45,19 @@ async def perform_assessment(investigation_id: str):
         async with httpx.AsyncClient(timeout=10) as client:
             resp = await client.get(graph_url, headers=headers)
             if resp.status_code != 200:
-                raise HTTPException(status_code=resp.status_code, detail=f"Failed to fetch graph from Graph DB: {resp.text}")
+                raise HTTPException(status_code=resp.status_code, detail=f"Failed to fetch graph from Graph DB: {redact_detail(resp.text)}")
             graph_data = resp.json()
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to communicate with Graph DB: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to communicate with Graph DB: {redact_detail(e)}")
 
     try:
         report = AssessmentEngine.generate_report(investigation_id, graph_data)
         assessments_db[investigation_id] = report
         return report
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to compute assessment report: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to compute assessment report: {redact_detail(e)}")
 
 @app.get("/api/v1/assessments/{investigation_id}", response_model=AssessmentReport)
 async def get_assessment(investigation_id: str, authorization: str = Header(None)):

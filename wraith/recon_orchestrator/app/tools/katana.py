@@ -1,9 +1,28 @@
 import json
 from typing import List, Optional
+from urllib.parse import parse_qs, urlsplit
 from .base import ReconTool, target_url, absolute_url, host_from_domain
 from .proxy import add_proxy_flags, add_user_agent_flag
-from ..schemas import ToolResults, EndpointResult
+from ..schemas import ToolResults, EndpointResult, ParameterResult
 from ..config import settings
+
+
+def _query_parameters(url: str) -> List[ParameterResult]:
+    try:
+        query = urlsplit(url).query
+    except ValueError:
+        return []
+    out = []
+    for name, values in parse_qs(query, keep_blank_values=True).items():
+        if not name.strip():
+            continue
+        out.append(ParameterResult(
+            name=name,
+            location="query",
+            param_type="text",
+            example_value=(values[0] if values else "") or None,
+        ))
+    return out
 
 class KatanaTool(ReconTool):
     # Bounded crawl: the wall-clock budget must exceed -crawl-duration plus time
@@ -31,13 +50,18 @@ class KatanaTool(ReconTool):
         # full-site mirror); -proxy routes egress through the intercepting
         # sidecar when enabled (Go tools resolve the single-label sidecar host
         # via extra_hosts).
+        auth = auth or {}
         cmd = ["-u", target_url(domain), "-j", "-silent",
-               "-crawl-duration", self.crawl_duration,
-               "-depth", "3",
+               "-crawl-duration", str(auth.get("crawl_duration") or self.crawl_duration),
+               "-depth", str(auth.get("depth") or "3"),
                "-rate-limit", str(settings.RECON_REQUEST_RATE_LIMIT)]
-        for name, value in ((auth or {}).get("headers") or {}).items():
+        if auth.get("headless"):
+            cmd.append("-headless")
+        if auth.get("js_crawl", True):
+            cmd.append("-js-crawl")
+        for name, value in (auth.get("headers") or {}).items():
             cmd.extend(["-H", f"{name}: {value}"])
-        cookies = (auth or {}).get("cookies") or {}
+        cookies = auth.get("cookies") or {}
         if cookies:
             cmd.extend(["-H", "Cookie: " + "; ".join(f"{k}={v}" for k, v in cookies.items())])
         return add_user_agent_flag(add_proxy_flags(cmd, "-proxy"), "-H")
@@ -62,7 +86,8 @@ class KatanaTool(ReconTool):
                         host=host,
                         url=url,
                         method=method,
-                        source_tool=self.name
+                        source_tool=self.name,
+                        parameters=_query_parameters(url),
                     ))
             except json.JSONDecodeError:
                 continue

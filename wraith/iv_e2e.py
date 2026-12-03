@@ -1,3 +1,11 @@
+import re
+
+def redact_detail(x):
+    s=str(x)
+    s=re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._\-+/=]+", r"\1[REDACTED]", s)
+    s=re.sub(r"(?i)(api[_-]?key|token|secret|password|session|cookie|authorization)([\"\'=: \s]+)([^\s,;\"\']+)", r"\1\2[REDACTED]", s)
+    return s
+
 #!/usr/bin/env python3
 """Wraith recon interception E2E — real sidecar, real orchestrator, two live merchants.
 Byte-identical-scope contract per merchant; every recon response shown verbatim IDs."""
@@ -69,7 +77,7 @@ def poll():
             st = d.get("status"); prog = d.get("progress"); cur = d.get("current_tool")
             print(f"      {dom:16s} sid={sid[:8]}.. HTTP {code} status={st} progress={prog} tool={cur}")
         except Exception as e:
-            print(f"      {dom:16s} poll-err: {e}")
+            print(f"      {dom:16s} poll-err: {redact_detail(e)}")
 
 t0 = time.time()
 while time.time() - t0 < 240:

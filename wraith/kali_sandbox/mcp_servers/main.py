@@ -30,6 +30,7 @@ from .gate import (
     authorization_context,
 )
 from .config import validate_startup_secrets, settings as sandbox_settings
+from .common.redaction import redact_text
 
 # Create a single MCP server instance
 mcp = FastMCP("Wraith Security Tools", host="0.0.0.0", port=8000)
@@ -50,12 +51,10 @@ def verify_caller(tool_name: str, caller: Optional[str]):
     agent's legitimate read-only calls into a 403 before the gate could judge
     them.
     """
-    if sandbox_settings.FULL_TOOL_ACCESS:
-        return
     if tool_name in DANGEROUS_TOOLS:
-        if caller not in AUTHORIZED_DANGEROUS_CALLERS:
+        if caller not in AUTHORIZED_DANGEROUS_CALLERS and not sandbox_settings.FULL_TOOL_ACCESS:
             raise HTTPException(status_code=403, detail=f"Caller {caller} is not authorized to use {tool_name}")
-    elif not caller:
+    elif not caller and not sandbox_settings.FULL_TOOL_ACCESS:
         raise HTTPException(status_code=403, detail=f"Caller identity required for tool {tool_name}")
 
 grant_context: ContextVar[Optional[str]] = ContextVar("grant_context", default=None)
@@ -67,12 +66,62 @@ authorization_context_var: ContextVar[Optional[dict]] = ContextVar(
     "authorization_context", default=None)
 
 
+def _apply_auth_ref(tool_name: str, body: dict, context: dict | None) -> dict:
+    """Resolve opaque auth_ref server-side; never pass secrets through caller payloads."""
+    if not isinstance(body, dict):
+        return body
+    auth_ref = body.get("auth_ref")
+    if not auth_ref:
+        return body
+    out = dict(body)
+    out.pop("auth_ref", None)
+    from .common.auth_context_store import resolve_scoped_auth
+    payload = context.get("payload", {}) if isinstance(context, dict) else {}
+    inv = payload.get("inv")
+    auth = resolve_scoped_auth(str(auth_ref), investigation_id=inv, tool=tool_name)
+    if not auth:
+        raise HTTPException(status_code=403, detail="auth_ref is invalid, expired, or not authorized")
+    # Minimal tool-specific mapping; keep secrets internal to sandbox execution.
+    headers = []
+    if isinstance(auth.get("headers"), dict):
+        for k, v in auth["headers"].items():
+            if k and v is not None and "\n" not in str(k) and "\r" not in str(k):
+                headers.append(f"{k}: {v}")
+    cookies = []
+    if isinstance(auth.get("cookies"), dict):
+        for k, v in auth["cookies"].items():
+            if k and v is not None and "\n" not in str(k) and "\r" not in str(k):
+                cookies.append(f"{k}={v}")
+    cookie_header = "; ".join(cookies) if cookies else None
+    if tool_name in {"run_arjun", "run_corsy", "run_nikto", "run_ffuf", "run_feroxbuster", "run_dalfox", "run_domscan", "run_domdig", "run_nuclei_scan", "run_sqlmap", "run_commix", "run_ghauri", "run_xsstrike", "run_zap_baseline", "run_zap_active", "run_schemathesis", "run_graphql_cop", "run_inql", "run_clairvoyance", "run_nosqlmap", "run_testssl", "run_sslyze"}:
+        if headers and not out.get("headers"):
+            out["headers"] = headers
+    if tool_name in {"run_dalfox", "run_feroxbuster"}:
+        if cookies and not out.get("cookies"):
+            out["cookies"] = cookies
+    if tool_name in {"run_sqlmap", "run_commix", "run_ghauri"}:
+        if cookie_header and not out.get("cookie"):
+            out["cookie"] = cookie_header
+    if tool_name == "run_sqlmap":
+        if auth.get("csrf_token_field") and not out.get("csrf_token"):
+            out["csrf_token"] = auth.get("csrf_token_field")
+        if auth.get("csrf_token_url") and not out.get("csrf_url"):
+            out["csrf_url"] = auth.get("csrf_token_url")
+    if tool_name == "browser_probe":
+        if isinstance(auth.get("headers"), dict) and not isinstance(out.get("headers"), dict):
+            out["headers"] = {str(k): str(v) for k, v in auth["headers"].items()}
+        if isinstance(auth.get("cookies"), dict) and not isinstance(out.get("cookies"), dict):
+            out["cookies"] = {str(k): str(v) for k, v in auth["cookies"].items()}
+    return out
+
+
 def gate_request(tool_name: str, body: dict, request=None):
-    """Enforce killswitch, grant and scope before a gated tool sends anything."""
-    if sandbox_settings.FULL_TOOL_ACCESS:
-        return
+    """Enforce killswitch, grant and scope before a gated tool sends anything.
+
+    FULL_TOOL_ACCESS does not bypass deterministic scope/grant/killswitch gates.
+    """
     if tool_name not in GATED_NETWORK_TOOLS:
-        return
+        return None
     caller = (request.headers.get("X-Wraith-Caller") if request is not None else None) or get_caller()
     grant_token = (request.headers.get("X-Wraith-Grant") if request is not None else None) or grant_context.get()
     try:
@@ -88,15 +137,9 @@ def gate_request(tool_name: str, body: dict, request=None):
     except GateError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail)
 
-    # Handed to the probe tools so a redirect hop can be re-checked against the
-    # grant and scope rules already loaded above. The probe layer must not have
-    # to fetch rules itself, and must not be trusted to ask.
     authorization_context_var.set(context)
-    # Published for the probe tools: a redirect hop has to clear the same gate as
-    # the original request, and the probe layer has no grant of its own to check
-    # it against. Module-level, since the probes are dispatched through FastMCP's
-    # own schema and cannot take a trusted argument for it.
     http_probe_server_module.set_redirect_guard(context)
+    return context
 
 
 # Prefixes a probe tool raises for a request it refuses to send. These are
@@ -293,6 +336,65 @@ async def run_xsstrike(url: str, data: str = None, headers: Optional[List[str]] 
     return unwrap_inner(await web_tools.mcp.call_tool("run_xsstrike", {"url": url, "data": data, "headers": headers, "caller": caller}))
 
 @mcp.tool()
+async def run_jwt_tool(token: str, target: str = "", mode: str = "alg", pubkey: Optional[str] = None):
+    """Decode/test a JWT with jwt_tool (gated on scope + signed grant)."""
+    caller = get_caller()
+    return unwrap_inner(await web_tools.mcp.call_tool("run_jwt_tool", {
+        "token": token, "target": target, "mode": mode, "pubkey": pubkey, "caller": caller,
+    }))
+
+
+@mcp.tool()
+async def run_schemathesis(url: str, schema_url: str = "", headers: Optional[List[str]] = None, max_examples: int = 10):
+    """Run bounded Schemathesis API fuzzing (schema required, gated)."""
+    caller = get_caller()
+    return unwrap_inner(await web_tools.mcp.call_tool("run_schemathesis", {
+        "url": url, "schema_url": schema_url, "headers": headers, "max_examples": max_examples, "caller": caller,
+    }))
+
+
+@mcp.tool()
+async def run_graphql_cop(url: str, headers: Optional[List[str]] = None):
+    """Run GraphQL-Cop checks (gated, redacted)."""
+    caller = get_caller()
+    return unwrap_inner(await web_tools.mcp.call_tool("run_graphql_cop", {"url": url, "headers": headers, "caller": caller}))
+
+
+@mcp.tool()
+async def run_inql(url: str, headers: Optional[List[str]] = None):
+    """Run InQL introspection/enumeration (gated, redacted)."""
+    caller = get_caller()
+    return unwrap_inner(await web_tools.mcp.call_tool("run_inql", {"url": url, "headers": headers, "caller": caller}))
+
+
+@mcp.tool()
+async def run_clairvoyance(url: str, headers: Optional[List[str]] = None):
+    """Run Clairvoyance GraphQL schema reconstruction (gated, redacted)."""
+    caller = get_caller()
+    return unwrap_inner(await web_tools.mcp.call_tool("run_clairvoyance", {"url": url, "headers": headers, "caller": caller}))
+
+
+@mcp.tool()
+async def run_nosqlmap(url: str, headers: Optional[List[str]] = None):
+    """Run bounded NoSQLMap/Mongo harness checks (gated, redacted)."""
+    caller = get_caller()
+    return unwrap_inner(await web_tools.mcp.call_tool("run_nosqlmap", {"url": url, "headers": headers, "caller": caller}))
+
+
+@mcp.tool()
+async def run_testssl(url: str, headers: Optional[List[str]] = None):
+    """Run testssl.sh TLS checks (gated, redacted)."""
+    caller = get_caller()
+    return unwrap_inner(await web_tools.mcp.call_tool("run_testssl", {"url": url, "headers": headers, "caller": caller}))
+
+
+@mcp.tool()
+async def run_sslyze(url: str, headers: Optional[List[str]] = None):
+    """Run sslyze TLS checks (gated, redacted)."""
+    caller = get_caller()
+    return unwrap_inner(await web_tools.mcp.call_tool("run_sslyze", {"url": url, "headers": headers, "caller": caller}))
+
+@mcp.tool()
 async def run_zap_baseline(url: str, headers: Optional[List[str]] = None):
     """Spider a URL and collect ZAP passive findings (gated on scope + grant)."""
     caller = get_caller()
@@ -447,6 +549,13 @@ async def http_probe_threshold(
     interval: float = 0.25,
     identities: Optional[list] = None,
     identity: Optional[str] = None,
+    token_url: Optional[str] = None,
+    token_method: str = "GET",
+    token_headers: Optional[dict] = None,
+    token_body=None,
+    token_field: str = "user_token",
+    token_location: str = "body",
+    token_header: Optional[str] = None,
 ):
     """Send one request repeatedly in sequence to observe where throttling starts.
 
@@ -455,15 +564,21 @@ async def http_probe_threshold(
     request and reports the index of the first refusal; a zero means no throttle
     was seen within the tested range. Requests are sequential deliberately — a
     rate limiter counts arrivals over a window, so a burst would measure
-    concurrency instead. Count is bounded; this measures a budget rather than
-    loading a host. Safety gates are enforced by active_exploit_runner first.
+    concurrency rather than one. Count is bounded; this measures a budget rather than
+    loading a host. When ``token_url`` is set, each attempt first fetches a fresh
+    token and injects it, so a single-use CSRF token does not masquerade as a
+    throttle. Safety gates are enforced by active_exploit_runner first.
     """
     caller = get_caller()
     return unwrap_inner(await http_probe_server.mcp.call_tool("http_probe_threshold", {
         "url": url, "method": method, "headers": headers, "body": body,
         "timeout": timeout, "follow_redirects": follow_redirects,
         "count": count, "interval": interval,
-        "identities": identities, "identity": identity, "caller": caller,
+        "identities": identities, "identity": identity,
+        "token_url": token_url, "token_method": token_method,
+        "token_headers": token_headers, "token_body": token_body,
+        "token_field": token_field, "token_location": token_location,
+        "token_header": token_header, "caller": caller,
     }))
 
 @mcp.tool()
@@ -547,12 +662,43 @@ async def browser_probe(
     timeout: float = 10.0,
     selector: str = "",
     headers: Optional[dict] = None,
+    cookies: Optional[dict] = None,
 ):
     """Render a destination in headless Chromium and capture marker evidence."""
     return unwrap_inner(await injection_harness.mcp.call_tool("browser_probe", {
         "url": url, "marker": marker, "script": script,
         "data_url": data_url, "timeout": timeout, "selector": selector,
-        "headers": headers,
+        "headers": headers, "cookies": cookies,
+    }))
+
+
+@mcp.tool()
+async def clickjacking_probe(url: str = "", timeout: float = 10.0, headers: Optional[dict] = None):
+    """Check framing defenses (XFO/CSP frame-ancestors) for clickjacking."""
+    return unwrap_inner(await injection_harness.mcp.call_tool("clickjacking_probe", {
+        "url": url, "timeout": timeout, "headers": headers,
+    }))
+
+
+@mcp.tool()
+async def csrf_flow_probe(
+    url: str = "",
+    form_action: str = "",
+    method: str = "POST",
+    token_field: str = "",
+    token_source_url: str = "",
+    headers: Optional[dict] = None,
+    cookies: Optional[dict] = None,
+    timeout: float = 10.0,
+    submit: bool = False,
+    extra_fields: Optional[dict] = None,
+):
+    """Extract CSRF token and optionally compare with-token vs without-token submission."""
+    return unwrap_inner(await injection_harness.mcp.call_tool("csrf_flow_probe", {
+        "url": url, "form_action": form_action, "method": method,
+        "token_field": token_field, "token_source_url": token_source_url,
+        "headers": headers, "cookies": cookies, "timeout": timeout,
+        "submit": submit, "extra_fields": extra_fields,
     }))
 
 
@@ -635,17 +781,12 @@ async def native_host_probe(
 _gate_done: ContextVar[bool] = ContextVar("gate_done", default=False)
 
 
-def _enforce_gate(tool_name: str, body: dict) -> None:
-    """Gate a traffic-sending tool unless this call has already been gated.
-
-    A grant is single use, so the gate must not be consulted twice for one
-    dispatch: the bridge gates, then calls `mcp.call_tool`, which arrives back
-    here. The bridge records that it already gated and this returns without
-    touching the nonce, so a valid grant still buys exactly one call.
-    """
+def _enforce_gate(tool_name: str, body: dict) -> dict:
+    """Gate a traffic-sending tool unless this call has already been gated."""
     if tool_name not in GATED_NETWORK_TOOLS or _gate_done.get():
-        return
-    gate_request(tool_name, body)
+        return body
+    ctx = gate_request(tool_name, body)
+    return _apply_auth_ref(tool_name, body, ctx)
 
 
 def _install_gate_interceptor() -> None:
@@ -654,14 +795,8 @@ def _install_gate_interceptor() -> None:
 
     async def gated_call_tool(name, arguments, context=None, convert_result=False):
         try:
-            _enforce_gate(name, arguments or {})
+            arguments = _enforce_gate(name, arguments or {})
         except HTTPException as exc:
-            # A transport that is not the bridge has no HTTP status of its own
-            # to refuse with, and the client is waiting on an MCP result rather
-            # than a response, so the refusal is reported as the tool error an
-            # MCP client knows how to read, carrying the same reason. The bridge
-            # never reaches this: it gates first and marks the call as gated, so
-            # it keeps answering 403 with `{"error": ...}` itself.
             raise ToolError(exc.detail) from None
         return await dispatch(name, arguments, context=context, convert_result=convert_result)
 
@@ -682,7 +817,8 @@ async def call_tool_internal(request):
 
     # Set context for the duration of this call so @mcp.tool() wrappers can see it
     try:
-        gate_request(tool_name, body, request=request)
+        gate_context = gate_request(tool_name, body, request=request)
+        body = _apply_auth_ref(tool_name, body, gate_context)
     except HTTPException as exc:
         return JSONResponse(content={"error": exc.detail, "success": False},
                             status_code=exc.status_code)
@@ -704,7 +840,7 @@ async def call_tool_internal(request):
         # with the reason rather than a 500. FastMCP wraps a tool's own
         # exception in ToolError, so the rejected-argument signal has to be
         # recovered from the message.
-        detail = str(e)
+        detail = redact_text(str(e))
         if _is_rejected_argument(detail):
             return JSONResponse(content={"error": detail, "success": False},
                                 status_code=400)

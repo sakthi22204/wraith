@@ -35,7 +35,7 @@ KILLSWITCH_KEY = "global:killswitch"
 NONCE_KEY_PREFIX = "gate:spent_nonce"
 
 INJECTION_HARNESS_TOOLS = frozenset({
-    "browser_probe", "oob_probe", "smtp_capture",
+    "browser_probe", "clickjacking_probe", "csrf_flow_probe", "oob_probe", "smtp_capture",
     "file_export_probe", "raw_socket_probe",
 })
 
@@ -52,6 +52,8 @@ GATED_NETWORK_TOOLS = frozenset({
     "run_arjun", "run_dalfox", "run_domscan", "run_domdig", "run_corsy",
     "run_commix", "run_ghauri", "run_jwt_tool", "run_nikto", "run_xsstrike",
     "run_zap_baseline", "run_zap_active",
+    "run_schemathesis", "run_graphql_cop", "run_inql", "run_clairvoyance",
+    "run_nosqlmap", "run_testssl", "run_sslyze",
 }) | INJECTION_HARNESS_TOOLS | NATIVE_HOST_TOOLS
 
 RESERVED_HOST_OPTIONS = frozenset({"RHOST", "RHOSTS", "LHOST", "LHOSTS"})
@@ -94,7 +96,7 @@ def _destination_of(tool_name: str, body: dict) -> tuple[list[str], Optional[str
                 raw = job.get("target_url")
         if raw:
             targets.append(str(raw))
-    elif tool_name in {"browser_probe", "file_export_probe", "raw_socket_probe"}:
+    elif tool_name in {"browser_probe", "clickjacking_probe", "csrf_flow_probe", "file_export_probe", "raw_socket_probe"}:
         raw = body.get("url")
         if not raw and tool_name == "raw_socket_probe":
             host, port = body.get("host"), body.get("port")
@@ -102,6 +104,10 @@ def _destination_of(tool_name: str, body: dict) -> tuple[list[str], Optional[str
                 raw = f"{host}:{port}"
         if raw:
             targets.append(str(raw))
+        if tool_name == "csrf_flow_probe":
+            for key in ("form_action", "token_source_url"):
+                if body.get(key):
+                    targets.append(str(body[key]))
     elif tool_name in {"http_probe", "http_probe_diff", "http_probe_race",
                        "http_probe_threshold", "http_probe_timing",
                        "http_probe_smuggle", "http_probe_websocket_auth"}:
@@ -116,7 +122,9 @@ def _destination_of(tool_name: str, body: dict) -> tuple[list[str], Optional[str
     elif tool_name in {"run_arjun", "run_dalfox", "run_domscan", "run_domdig",
                        "run_corsy", "run_commix", "run_ghauri", "run_nikto",
                        "run_xsstrike", "run_zap_baseline", "run_zap_active",
-                       "run_ffuf", "run_feroxbuster"}:
+                       "run_ffuf", "run_feroxbuster",
+                       "run_schemathesis", "run_graphql_cop", "run_inql", "run_clairvoyance",
+                       "run_nosqlmap", "run_testssl", "run_sslyze"}:
         if body.get("url"):
             targets.append(str(body["url"]))
     elif tool_name == "run_jwt_tool":

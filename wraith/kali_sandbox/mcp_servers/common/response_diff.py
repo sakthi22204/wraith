@@ -13,7 +13,7 @@ is reported as uninteresting rather than as a finding.
 """
 import re
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 # Headers whose presence, absence, or value change is security-relevant.
 # ``content-length`` is deliberately absent: it is derived from the body, so a
@@ -178,7 +178,21 @@ def _first_divergence(a: str, b: str) -> int:
     return limit
 
 
-def _body_delta(baseline_body: str, variant_body: str) -> Dict[str, Any]:
+def _response_tokens(body: str) -> set:
+    text = re.sub(r"<[^>]+>", " ", body or "")
+    return set(re.findall(r"[A-Za-z0-9_]{3,}", text))
+
+
+def _new_response_tokens(baseline_body: str, variant_body: str,
+                         request_url: str = "") -> List[str]:
+    request_tokens = set(re.findall(r"[A-Za-z0-9_]{3,}", unquote(request_url or "")))
+    baseline_tokens = _response_tokens(baseline_body)
+    variant_tokens = _response_tokens(variant_body)
+    return sorted((variant_tokens - baseline_tokens) - request_tokens)
+
+
+def _body_delta(baseline_body: str, variant_body: str,
+                request_url: str = "") -> Dict[str, Any]:
     """Describe how two bodies differ, ignoring expected volatile fields."""
     base_raw = baseline_body or ""
     var_raw = variant_body or ""
@@ -202,6 +216,9 @@ def _body_delta(baseline_body: str, variant_body: str) -> Dict[str, Any]:
     base_leaks = set(scan_leaks(base_norm))
     var_leaks = set(scan_leaks(var_norm))
     newly_exposed = sorted(var_leaks - base_leaks)
+    new_tokens = _new_response_tokens(base_norm, var_norm, request_url)
+    length_delta = len(var_norm) - len(base_norm)
+    structural_data_change = len(new_tokens) >= 5 and abs(length_delta) >= 100
 
     common_prefix = base_norm[:offset]
     tail = base_norm[max(0, len(base_norm) - (len(base_norm) - _common_suffix(base_norm, var_norm))):]
@@ -212,9 +229,13 @@ def _body_delta(baseline_body: str, variant_body: str) -> Dict[str, Any]:
             f"not present in baseline (first divergence at byte {offset})"
         )
     elif var_norm[:offset] == base_norm[:offset] and len(var_norm) != len(base_norm):
+        suffix = (
+            f" with {len(new_tokens)} new response data tokens not echoed from the request"
+            if structural_data_change else ""
+        )
         summary = (
-            f"variant body is a {len(var_norm) - len(base_norm):+d} byte variation "
-            f"of the baseline (first divergence at byte {offset})"
+            f"variant body is a {length_delta:+d} byte variation "
+            f"of the baseline (first divergence at byte {offset}){suffix}"
         )
     else:
         summary = f"response content diverges from baseline at byte {offset}"
@@ -227,6 +248,8 @@ def _body_delta(baseline_body: str, variant_body: str) -> Dict[str, Any]:
         "baseline_length": len(base_raw),
         "variant_length": len(var_raw),
         "newly_exposed_patterns": newly_exposed,
+        "new_response_token_count": len(new_tokens),
+        "material_body_change": structural_data_change,
         "common_prefix_length": len(common_prefix),
     }
 
@@ -397,8 +420,12 @@ def classify_differential(baseline: Dict[str, Any], variant: Dict[str, Any]) -> 
     for name, pair in headers["changed"].items():
         signals.append(f"header '{name}' changed: {pair['baseline']!r} -> {pair['variant']!r}")
 
-    body = _body_delta(baseline.get("response_body") or "", variant.get("response_body") or "")
+    body = _body_delta(baseline.get("response_body") or "",
+                       variant.get("response_body") or "",
+                       variant.get("request_url") or variant.get("final_url") or "")
     if body.get("newly_exposed_patterns"):
+        signals.append(body["summary"])
+    elif body.get("material_body_change"):
         signals.append(body["summary"])
 
     base_time = baseline.get("elapsed_ms")

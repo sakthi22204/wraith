@@ -3,6 +3,7 @@ import asyncio
 import logging
 from typing import List, Optional
 from .config import settings
+from .redaction import redact_text
 
 logger = logging.getLogger(__name__)
 
@@ -89,7 +90,7 @@ class DockerSpawner:
                         break
                     except httpx.HTTPError as e:
                         last_error = e
-                        logger.warning(f"Failed to cleanup container '{container_id}' on broker (attempt {attempt}/3): {e}")
+                        logger.warning("Failed to cleanup container %s on broker (attempt %s/3): %s", container_id, attempt, redact_text(str(e)))
                         await asyncio.sleep(1)
                 if last_error:
                     logger.warning(f"Container '{container_id}' was NOT cleaned up after 3 attempts.")

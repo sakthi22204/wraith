@@ -146,11 +146,19 @@ def scrub_set_cookie(value: str) -> str:
 
 
 
+_SENSITIVE_HEADER_LINE = re.compile(
+    r"(?im)^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|x-csrf-token|x-xsrf-token|x-session-token):\s*.*$"
+)
+_BEARER_LINE = re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._\-+/=]+")
+
+
 def redact_text(text: str) -> str:
     """Mask secret-shaped substrings in free text (bodies, query strings)."""
     if not text:
         return text
     result = text
+    result = _SENSITIVE_HEADER_LINE.sub(lambda m: f"{m.group(1)}: {REDACTED}", result)
+    result = _BEARER_LINE.sub(lambda m: f"{m.group(1)} {REDACTED}", result)
     for _name, pattern in _VALUE_PATTERNS:
         if _name == "assignment":
             # Preserve the key so the reader can see WHICH field was secret.
@@ -392,3 +400,41 @@ def redact_capture(capture: Dict[str, Any]) -> Dict[str, Any]:
             (redacted.get("response_headers") or {}).get("content-type", ""),
         )
     return redacted
+
+
+
+def redact_mapping(data: Any) -> Any:
+    if isinstance(data, dict):
+        out = {}
+        for k, v in data.items():
+            lk = str(k).lower()
+            if lk in SENSITIVE_HEADERS or lk.replace("-", "") in {f.replace("-", "") for f in PII_BODY_FIELDS} or any(x in lk for x in ("auth","cookie","token","secret","password","session","csrf","key")):
+                out[k] = REDACTED
+            else:
+                out[k] = redact_mapping(v)
+        return out
+    if isinstance(data, list):
+        return [redact_mapping(v) for v in data]
+    if isinstance(data, tuple):
+        return tuple(redact_mapping(v) for v in data)
+    if isinstance(data, str):
+        return redact_text(data)
+    return data
+
+
+def redact_url(url: str) -> str:
+    if not isinstance(url, str) or not url:
+        return url
+    try:
+        from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+        parts = urlsplit(url)
+        q = []
+        for k, v in parse_qsl(parts.query, keep_blank_values=True):
+            lk = k.lower().replace("-", "")
+            if lk in {f.replace("-", "") for f in PII_BODY_FIELDS} or any(x in lk for x in ("token","secret","password","auth","key","session","csrf")):
+                q.append((k, REDACTED))
+            else:
+                q.append((k, redact_text(v)))
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(q, doseq=True), parts.fragment))
+    except Exception:
+        return redact_text(url)

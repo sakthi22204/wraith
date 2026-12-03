@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List, Optional, Any
 
 class NmapPort(BaseModel):
@@ -75,6 +75,7 @@ class ScannerResult(BaseModel):
     findings: List[str] = []
     inconclusive: bool = False
     raw_output: Optional[str] = None
+    capabilities: dict = Field(default_factory=dict)
 
 
 class ZapAlert(BaseModel):

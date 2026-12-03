@@ -31,7 +31,7 @@ class _StubTool:
         self.targets = []
         self.extra_url_batches = []
 
-    async def run(self, domain, extra_urls=None, force_extra=False):
+    async def run(self, domain, extra_urls=None, force_extra=False, auth=None):
         self.targets.append(domain)
         if extra_urls:
             self.extra_url_batches.append(tuple(extra_urls))

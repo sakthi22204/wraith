@@ -1,7 +1,7 @@
 import httpx
 from typing import List, Optional
 from .config import settings
-from .schemas import HostResult, PortResult, EndpointResult
+from .schemas import HostResult, PortResult, EndpointResult, ParameterResult
 
 class GraphClient:
     def __init__(self, base_url: str = settings.GRAPH_DB_URL):
@@ -112,6 +112,19 @@ class GraphClient:
                 "url": endpoint.url,
                 "method": endpoint.method,
                 "source_tool": endpoint.source_tool
+            }
+        )
+        response.raise_for_status()
+        return response.json()
+
+    async def upsert_parameter(self, endpoint_id: str, parameter: ParameterResult):
+        response = await self._client.post(
+            f"/endpoints/{endpoint_id}/parameters",
+            json={
+                "name": parameter.name,
+                "location": parameter.location,
+                "param_type": parameter.param_type,
+                "example_value": parameter.example_value,
             }
         )
         response.raise_for_status()

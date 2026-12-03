@@ -19,6 +19,7 @@ app.include_router(router, prefix="/api/v1")
 import docker
 from .whitelist import ALLOWED_IMAGES
 from .config import validate_startup_secrets
+from .redaction import redact_detail
 
 @app.on_event("startup")
 async def startup_event():
@@ -38,7 +39,7 @@ async def startup_event():
             try:
                 client.images.pull(image)
             except Exception as e:
-                print(f"Failed to pre-pull {image}: {e}")
+                print(f"Failed to pre-pull {image}: {redact_detail(e)}")
 
 @app.get("/health")
 async def health_check():

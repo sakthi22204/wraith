@@ -19,6 +19,7 @@ from .schema import (
     ReconSession, AgentSession, Investigation, InvestigationCreate
 )
 from .severity import adjudicate_severity
+from .redaction import redact_detail
 
 
 def scope_host(target: str) -> str:
@@ -77,12 +78,12 @@ def retry_on_transient_error(max_retries=3, initial_delay=0.05):
                     return await func(*args, **kwargs)
                 except neo4j.exceptions.TransientError as e:
                     if retries >= max_retries:
-                        print(f"Max retries reached for {func.__name__} after TransientError: {e}")
+                        print(f"Max retries reached for {func.__name__} after TransientError: {redact_detail(e)}")
                         raise
                     # Check for specific code if possible, but Transaction.Outdated is common for this
                     retries += 1
                     sleep_time = delay * (1 + random.random()) # jitter
-                    print(f"TransientError in {func.__name__}, retry {retries}/{max_retries} in {sleep_time:.3f}s: {e}")
+                    print(f"TransientError in {func.__name__}, retry {retries}/{max_retries} in {sleep_time:.3f}s: {redact_detail(e)}")
                     await asyncio.sleep(sleep_time)
                     delay *= 2 # exponential backoff
                 except Exception:
@@ -302,12 +303,14 @@ class Neo4jRepository:
         query = """
         MATCH (e:Endpoint {id: $endpoint_id})
         MERGE (p:Parameter {id: $p_id})
-        SET p.name = $name, p.location = $location, p.param_type = $param_type
+        SET p.name = $name, p.location = $location, p.param_type = $param_type,
+            p.example_value = $example_value
         MERGE (e)-[:HAS_PARAMETER]->(p)
         RETURN p
         """
         result = await self.session.run(query, endpoint_id=endpoint_id, p_id=p_id, name=param.name,
-                                      location=param.location, param_type=param.param_type)
+                                      location=param.location, param_type=param.param_type,
+                                      example_value=param.example_value)
         record = _require_parent(await result.single(), "Endpoint", endpoint_id)
         return Parameter(**record["p"])
 

@@ -283,6 +283,10 @@ services:
       - api.addrs.addr.name=.*
       - -config
       - api.addrs.addr.regex=true
+    # Session DB files are ephemeral; secrets must never reach ZAP state, but
+    # session persistence is also kept off-disk as defense in depth.
+    tmpfs:
+      - /home/zap/.ZAP/session:uid=1000,gid=1000,mode=0700
     # ZAP's JVM plus the active scanner's per-host work set exceed 2g on a
     # realistic target; at that ceiling the API stops answering health probes
     # and eventually drops in-flight scan-status connections. 4g leaves room

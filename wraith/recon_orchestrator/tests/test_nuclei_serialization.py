@@ -31,7 +31,7 @@ class _Recorder:
         self.max_in_flight = 0
         self.delay = delay
 
-    async def run(self, domain, extra_urls=None):
+    async def run(self, domain, extra_urls=None, auth=None):
         self.in_flight += 1
         self.max_in_flight = max(self.max_in_flight, self.in_flight)
         try:

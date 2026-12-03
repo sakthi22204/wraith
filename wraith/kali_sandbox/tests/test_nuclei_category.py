@@ -19,7 +19,7 @@ async def test_nuclei_category_string_is_accepted():
         )
 
         cmd = mock_run.call_args[0][0]
-        assert cmd == ["nuclei", "-u", "http://juice_shop:3000", "-jsonl", "-silent", "-dc", "-c", "15", "-timeout", "5", "-t", "http/vulnerabilities"]
+        assert cmd == ["nuclei", "-u", "http://juice_shop:3000", "-jsonl", "-silent", "-dc", "-c", "15", "-timeout", "5", "-retries", "1", "-t", "http/vulnerabilities"]
 
 
 @pytest.mark.asyncio
@@ -34,7 +34,7 @@ async def test_nuclei_category_default_string():
         )
 
         cmd = mock_run.call_args[0][0]
-        assert cmd == ["nuclei", "-u", "http://juice_shop:3000", "-jsonl", "-silent", "-dc", "-c", "15", "-timeout", "5"]
+        assert cmd == ["nuclei", "-u", "http://juice_shop:3000", "-jsonl", "-silent", "-dc", "-c", "15", "-timeout", "5", "-retries", "1"]
 
 
 @pytest.mark.asyncio
@@ -49,7 +49,7 @@ async def test_nuclei_category_enum_still_supported():
         )
 
         cmd = mock_run.call_args[0][0]
-        assert cmd == ["nuclei", "-u", "http://juice_shop:3000", "-jsonl", "-silent", "-dc", "-c", "15", "-timeout", "5", "-t", "http/cves"]
+        assert cmd == ["nuclei", "-u", "http://juice_shop:3000", "-jsonl", "-silent", "-dc", "-c", "15", "-timeout", "5", "-retries", "1", "-t", "http/cves"]
 
 @pytest.mark.asyncio
 async def test_nuclei_category_invalid_is_graceful():
@@ -67,3 +67,13 @@ async def test_nuclei_category_invalid_is_graceful():
         text = str(result)
         assert "Invalid category" in text
         assert "wordpress" in text
+
+
+@pytest.mark.asyncio
+async def test_nuclei_curated_profile_maps_to_tags_and_severity():
+    server = NucleiServer()
+    with patch.object(server, "run_tool", new=AsyncMock(return_value=SUCCESS)) as mock_run:
+        await server.mcp.call_tool("run_nuclei_scan", {"target": "http://juice_shop:3000", "category": "safe-default", "caller": "exploit_agent"})
+        cmd = mock_run.call_args[0][0]
+        assert "-tags" in cmd and "-severity" in cmd
+        assert "tech,misconfig,exposure,default-login,config,panel" in cmd

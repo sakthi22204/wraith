@@ -32,7 +32,7 @@ async def trigger(orc, domain="juice_shop:3000"):
     queued = set()
     running = []
 
-    async def fake_run_tool(self, session_id, investigation_id, domain, tool):
+    async def fake_run_tool(self, session_id, investigation_id, domain, tool, auth=None):
         launched.append(tool.name)
         queued.add(f"{tool.name}:{domain}")
         return True

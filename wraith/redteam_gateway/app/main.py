@@ -104,10 +104,10 @@ async def _authorize(payload: dict, actor_note: str) -> dict:
                 f"{RUNNER_URL}/redteam/authorize", json=payload, headers=headers,
             )
         except httpx.HTTPError as exc:
-            raise HTTPException(status_code=502, detail=f"Runner authorization failed: {exc}") from exc
+            raise HTTPException(status_code=502, detail=f"Runner authorization failed: {redact_detail(exc)}") from exc
     if response.status_code >= 400:
         detail = response.text[:1000]
-        raise HTTPException(status_code=response.status_code, detail=f"Runner refused C2 authorization: {detail}")
+        raise HTTPException(status_code=response.status_code, detail=f"Runner refused C2 authorization: {redact_detail(detail)}")
     return response.json()
 
 
@@ -144,7 +144,7 @@ async def run_c2_action(
     try:
         claims = verify_grant(grant, GATE_SECRET)
     except ValueError as exc:
-        raise HTTPException(status_code=403, detail=f"Runner grant rejected: {exc}") from exc
+        raise HTTPException(status_code=403, detail=f"Runner grant rejected: {redact_detail(exc)}") from exc
 
     expected_host = authority_of(request.target)
     if (

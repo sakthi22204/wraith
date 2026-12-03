@@ -2,6 +2,8 @@ import re
 from typing import List, Optional
 from .common.base_server import BaseSecurityServer
 from .common.parsers import HydraResult
+from .common.redaction import redact_text as _redact_tool_output
+
 
 class HydraServer(BaseSecurityServer):
     def __init__(self):
@@ -40,7 +42,7 @@ class HydraServer(BaseSecurityServer):
                 target=target,
                 service=service,
                 valid_credentials=valid_creds,
-                raw_output=res["stdout"]
+                raw_output=_redact_tool_output(res["stdout"])
             )
 
 if __name__ == "__main__":

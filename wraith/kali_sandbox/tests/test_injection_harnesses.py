@@ -311,9 +311,12 @@ class TestOOBProbe:
 
     def test_interactsh_poll_is_correlated_and_redacted(self, harness, monkeypatch):
         async def fake_session(server_url, auth_token=""):
-            return {"correlation_id": "cid123", "secret_key": "sek", "expires": 9999999999}
+            return {"correlation_id": "cid123", "secret": "sek", "private_key": object(), "token": auth_token, "registered": True}
 
-        async def fake_poll(server_url, correlation_id, secret_key, auth_token=""):
+        async def fake_poll(server_url, correlation_id, secret, auth_token="", private_key=None):
+            assert correlation_id == "cid123"
+            assert secret == "sek"
+            assert private_key is not None
             return [{"protocol": "http", "raw-request": "GET /?token=secret HTTP/1.1", "remote-address": "1.2.3.4"}]
 
         monkeypatch.setattr(harness_mod.settings, "INTERACTSH_SERVER_URL", "http://interactsh:8080")

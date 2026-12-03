@@ -2,6 +2,8 @@ import re
 from typing import List, Optional
 from .common.base_server import BaseSecurityServer
 from .common.parsers import MetasploitResult, MetasploitModule
+from .common.redaction import redact_text as _redact_tool_output
+
 
 class MetasploitServer(BaseSecurityServer):
     def __init__(self):
@@ -75,7 +77,7 @@ class MetasploitServer(BaseSecurityServer):
                     success=False,
                     inconclusive=True,
                     session_info={},
-                    raw_output=(
+                    raw_output=_redact_tool_output(
                         res.get("error")
                         or res.get("stderr")
                         or "msfconsole produced no output, so it reached no verdict."
@@ -94,7 +96,7 @@ class MetasploitServer(BaseSecurityServer):
                 module=module,
                 success=success,
                 session_info=session_info,
-                raw_output=res["stdout"]
+                raw_output=_redact_tool_output(res["stdout"])
             )
 
 if __name__ == "__main__":

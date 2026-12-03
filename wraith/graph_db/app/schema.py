@@ -160,6 +160,7 @@ class ParameterBase(BaseModel):
     name: str
     location: str # query/body/header/cookie
     param_type: str
+    example_value: Optional[str] = None
 
 class ParameterCreate(ParameterBase):
     pass

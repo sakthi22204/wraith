@@ -16,6 +16,8 @@ The bridge is covered too, but for the opposite failure: its grant is single use
 so the interceptor must not spend it a second time on the way through.
 """
 
+import json
+
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -63,6 +65,13 @@ _DISPATCHABLE_BODIES = {
     "run_xsstrike": {"url": "http://127.0.0.1/"},
     "run_zap_baseline": {"url": "http://127.0.0.1/"},
     "run_zap_active": {"url": "http://127.0.0.1/"},
+    "run_schemathesis": {"url": "http://127.0.0.1/", "schema_url": "http://127.0.0.1/openapi.json"},
+    "run_graphql_cop": {"url": "http://127.0.0.1/graphql"},
+    "run_inql": {"url": "http://127.0.0.1/graphql"},
+    "run_clairvoyance": {"url": "http://127.0.0.1/graphql"},
+    "run_nosqlmap": {"url": "http://127.0.0.1/"},
+    "run_testssl": {"url": "https://127.0.0.1/"},
+    "run_sslyze": {"url": "https://127.0.0.1/"},
     "http_probe": {"url": "http://127.0.0.1/"},
     "http_probe_diff": {"url": "http://127.0.0.1/a", "variants": [{"url": "http://127.0.0.1/b"}]},
     "http_probe_race": {"url": "http://127.0.0.1/"},
@@ -91,6 +100,13 @@ _PROVIDER_FOR_TOOL = {
     "run_jwt_tool": "web_tools",
     "run_nikto": "web_tools",
     "run_xsstrike": "web_tools",
+    "run_schemathesis": "web_tools",
+    "run_graphql_cop": "web_tools",
+    "run_inql": "web_tools",
+    "run_clairvoyance": "web_tools",
+    "run_nosqlmap": "web_tools",
+    "run_testssl": "web_tools",
+    "run_sslyze": "web_tools",
     "run_zap_baseline": "zap",
     "run_zap_active": "zap",
     "http_probe": "http_probe_server",
@@ -311,3 +327,108 @@ class TestTheBridgeStillGatesOnce:
 
         assert _call_raw("run_nmap_scan", {"target": "127.0.0.1"}).root.isError is True
         assert stub_providers["nmap"].calls == []
+
+
+class TestThresholdWrapperForwardsTokenRefresh:
+    """The transport wrapper is a second copy of the tool signature.
+
+    The inner token-refresh tests call the per-tool server directly, so they
+    cannot catch a wrapper that accepts the request but forgets to forward
+    ``token_url``. That is exactly how a token-protected sweep was misread as
+    an unthrottled endpoint: every attempt carried no token and got a 302.
+    """
+
+    @pytest.mark.asyncio
+    async def test_all_token_refresh_arguments_survive_the_wrapper(self, monkeypatch):
+        import mcp_servers.main as main_mod
+
+        seen = {}
+
+        async def fake_call_tool(name, body):
+            seen["name"] = name
+            seen["body"] = body
+            return (None, {"forwarded": True})
+
+        monkeypatch.setattr(
+            main_mod.http_probe_server.mcp, "call_tool", fake_call_tool)
+        tool = main_mod.mcp._tool_manager._tools["http_probe_threshold"]
+
+        await tool.fn(
+            url="http://target.test/login", count=2,
+            token_url="http://target.test/form",
+            token_method="GET",
+            token_headers={"Cookie": "security=high"},
+            token_body=None,
+            token_field="user_token",
+            token_location="query",
+            token_header=None,
+        )
+
+        assert seen["name"] == "http_probe_threshold"
+        assert seen["body"]["token_url"] == "http://target.test/form"
+        assert seen["body"]["token_method"] == "GET"
+        assert seen["body"]["token_headers"] == {"Cookie": "security=high"}
+        assert seen["body"]["token_field"] == "user_token"
+        assert seen["body"]["token_location"] == "query"
+
+
+class TestBridgeForwardsThresholdTokenRefresh:
+    """The bridge must carry token-refresh fields through the outer wrapper.
+
+    The inner token-refresh tests call the per-tool server directly, so they
+    cannot see the outer transport wrapper dropping ``token_url``. This drives
+    the real bridge route with a fake token page and fake login response: a
+    dropped token field shows up as zero refreshes, not as a successful sweep.
+    """
+
+    def _client(self):
+        from fastapi import FastAPI
+
+        app = FastAPI()
+        for route in mcp._custom_starlette_routes:
+            app.router.routes.append(route)
+        return TestClient(app)
+
+    def test_token_refresh_survives_the_bridge(self, monkeypatch):
+        import mcp_servers.main as main_mod
+        from mcp_servers.http_probe_server import ProbeCapture
+
+        token_number = {"n": 0}
+        target_urls = []
+
+        async def fake_probe(**kw):
+            if kw["url"].endswith("/form"):
+                token_number["n"] += 1
+                return ProbeCapture(
+                    request_url=kw["url"], status_code=200,
+                    reached_target=True,
+                    response_body=(
+                        '<input type="hidden" name="user_token" '
+                        f'value="tok{token_number["n"]}">'))
+            target_urls.append(kw["url"])
+            return ProbeCapture(
+                request_url=kw["url"], status_code=200,
+                reached_target=True, response_body="bad password")
+
+        monkeypatch.setattr(main_mod.http_probe_server, "probe", fake_probe)
+        monkeypatch.setattr(main_mod, "gate_request", lambda *a, **k: None)
+
+        response = self._client().post(
+            "/tools/http_probe_threshold/call",
+            json={
+                "url": "http://target.test/login?username=u&password=bad",
+                "count": 3,
+                "interval": 0,
+                "token_url": "http://target.test/form",
+                "token_field": "user_token",
+                "token_location": "query",
+            },
+            headers={"X-Wraith-Caller": "active_exploit_runner"},
+        )
+
+        assert response.status_code == 200
+        sweep = json.loads(response.json()[0]["text"])
+        assert sweep["token_refreshed_count"] == 3
+        assert sweep["token_failure_count"] == 0
+        assert [c["status_code"] for c in sweep["captures"]] == [200, 200, 200]
+        assert all("user_token=tok" in url for url in target_urls)

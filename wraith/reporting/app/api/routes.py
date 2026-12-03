@@ -30,6 +30,10 @@ env = Environment(
 )
 
 import logging
+try:
+    from app.redaction import redact_detail as redact_text
+except Exception:
+    def redact_text(x): return str(x)
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +42,7 @@ def parse_date(ts):
     try:
         return datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
     except ValueError as e:
-        logger.warning(f"Malformed ISO date string encountered in parse_date: '{ts}'. Fallback to utcnow. Error: {e}")
+        logger.warning('Malformed ISO date string in parse_date; fallback to utcnow. Error: %s', redact_text(str(e)))
         return datetime.utcnow()
 
 # Primary Investigation Report routes

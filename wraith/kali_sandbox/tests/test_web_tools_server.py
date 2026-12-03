@@ -45,7 +45,7 @@ def _server(monkeypatch):
 
 
 def _stub_run_tool(srv, monkeypatch, result):
-    async def _run_tool(cmd, timeout=None):
+    async def _run_tool(cmd, timeout=None, env=None):
         return result
     monkeypatch.setattr(srv, "run_tool", _run_tool)
 
@@ -286,7 +286,10 @@ async def test_a_timeout_is_inconclusive_for_every_scanner(monkeypatch):
         res = await _tool(srv, name)(**body)
         assert res.inconclusive is True, name
         assert res.findings == [], name
-        assert "timed out" in res.raw_output, name
+        if name == "run_jwt_tool":
+            assert "secret safety" in res.raw_output or "timed out" in res.raw_output, name
+        else:
+            assert "timed out" in res.raw_output, name
 
 
 @pytest.mark.asyncio
@@ -353,7 +356,7 @@ async def test_commix_is_forced_out_of_stdin_target_mode(monkeypatch):
     srv = _server(monkeypatch)
     seen = {}
 
-    async def _run_tool(cmd, timeout=None):
+    async def _run_tool(cmd, timeout=None, env=None):
         seen["cmd"] = cmd
         return {"stdout": "[-] (not vulnerable)\n", "stderr": "", "exit_code": 0,
                 "success": True}
@@ -403,7 +406,7 @@ async def test_dalfox_uses_json_output(monkeypatch):
     srv = _server(monkeypatch)
     seen = {}
 
-    async def _run_tool(cmd, timeout=None):
+    async def _run_tool(cmd, timeout=None, env=None):
         seen["cmd"] = cmd
         return {
             "stdout": '{"findings":[],"meta":{"findings_count":0}}',
@@ -441,7 +444,7 @@ async def test_dom_tools_use_pinned_payload_argv(monkeypatch):
     srv = _server(monkeypatch)
     seen = {}
 
-    async def _run_tool(cmd, timeout=None):
+    async def _run_tool(cmd, timeout=None, env=None):
         seen[cmd[1] if cmd[0] == "node" else cmd[0]] = cmd
         return {
             "stdout": "[]", "stderr": "", "exit_code": 0, "success": True,

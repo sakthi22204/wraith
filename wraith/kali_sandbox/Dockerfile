@@ -28,12 +28,56 @@ RUN apt-get update && apt-get install -y \
     dalfox \
     ffuf \
     feroxbuster \
+    testssl.sh \
+    sslyze \
     && rm -rf /var/lib/apt/lists/*
+
+# Nikto: avoid secret leakage via process argv. Read headers from env/file.
+RUN python3 - <<'PYN'
+from pathlib import Path
+p = Path('/var/lib/nikto/plugins/nikto_core.plugin')
+s = p.read_text()
+old = """    # Add custom headers from CLI if any
+    if (defined $CLI{'headers'} && @{ $CLI{'headers'} }) {
+        foreach my $header (@{ $CLI{'headers'} }) {
+            if ($header =~ /^([^:]+):\\s*(.+)$/) {
+                my ($headername, $value) = ($1, $2);
+                $request{$headername} = $value;
+            }
+        }
+    }"""
+new = r"""    # Add custom headers from CLI/file/env; file/env avoids secret argv exposure.
+    my @extra_headers;
+    if (defined $CLI{'headers'} && @{ $CLI{'headers'} }) { push @extra_headers, @{ $CLI{'headers'} }; }
+    if (defined $ENV{'NIKTO_HEADERS_FILE'} && -r $ENV{'NIKTO_HEADERS_FILE'}) {
+        if (open(my $eh, '<', $ENV{'NIKTO_HEADERS_FILE'})) {
+            while (my $line = <$eh>) { chomp($line); $line =~ s/\r$//; next if $line =~ /^\s*$/; push @extra_headers, $line; }
+            close($eh);
+        }
+    }
+    foreach my $header (@extra_headers) {
+        if ($header =~ /^@(.+)$/) {
+            my $hf = $1;
+            if (open(my $fh, '<', $hf)) {
+                while (my $line = <$fh>) { chomp($line); $line =~ s/\r$//; next if $line =~ /^\s*$/; if ($line =~ /^([^:]+):\s*(.+)$/) { $request{$1} = $2; } }
+                close($fh);
+            }
+            next;
+        }
+        if ($header =~ /^([^:]+):\s*(.+)$/) {
+            $request{$1} = $2;
+        }
+    }"""
+if old not in s:
+    raise SystemExit('nikto patch anchor not found')
+p.write_text(s.replace(old, new))
+print('nikto patched')
+PYN
 
 WORKDIR /app
 
 COPY requirements.txt .
-RUN pip3 install --no-cache-dir --break-system-packages -r requirements.txt
+RUN pip3 install --no-cache-dir --break-system-packages --ignore-installed -r requirements.txt
 
 # Phase 1.9 tools that Kali does not package. Each is cloned to /opt and its
 # script or console entrypoint is referenced by the web tools server. The
@@ -84,7 +128,47 @@ RUN for i in 1 2 3; do \
         && break \
         || { [ "$i" -lt 3 ] && sleep 5 || exit 1; }; \
     done \
-    && PUPPETEER_SKIP_DOWNLOAD=true npm --prefix /opt/domscan ci --legacy-peer-deps --no-audit --no-fund
+    && PUPPETEER_SKIP_DOWNLOAD=true npm --prefix /opt/domscan ci --legacy-peer-deps --no-audit --no-fund \
+    && python3 - <<'PYDOM'
+from pathlib import Path
+p = Path('/opt/domscan/scan.js')
+s = p.read_text()
+old_opt = """  .option('cookie', {
+    alias: 'c',
+    describe: 'Specify cookies (multiple values allowed)',
+    array: true
+  })"""
+new_opt = """  .option('cookie', {
+    alias: 'c',
+    describe: 'Specify cookies (multiple values allowed)',
+    array: true
+  })
+  .option('header', {
+    alias: 'H',
+    describe: 'Specify HTTP headers (multiple values allowed)',
+    array: true
+  })"""
+old_set = """  // Set cookies
+  if (argv.cookies !== undefined) {"""
+new_set = """  // Set extra HTTP headers
+  if (argv.header !== undefined) {
+    if (typeof argv.header === "string") argv.header = [argv.header];
+    const extra = {};
+    for (const h of argv.header) {
+      if (!h || !String(h).includes(":")) continue;
+      const idx = String(h).indexOf(":");
+      const k = String(h).slice(0, idx).trim();
+      const v = String(h).slice(idx + 1).trim();
+      if (k) extra[k] = v;
+    }
+    if (Object.keys(extra).length) await page.setExtraHTTPHeaders(extra);
+  }
+
+  // Set cookies
+  if (argv.cookies !== undefined) {"""
+assert old_opt in s and old_set in s
+p.write_text(s.replace(old_opt, new_opt).replace(old_set, new_set))
+PYDOM
 
 RUN for i in 1 2 3; do \
         rm -rf /opt/domdig \
@@ -97,6 +181,14 @@ RUN for i in 1 2 3; do \
     done \
     && PUPPETEER_SKIP_DOWNLOAD=true npm --prefix /opt/domdig ci --legacy-peer-deps --no-audit --no-fund \
     && python3 -c "from pathlib import Path; p=Path('/opt/domdig/domdig.js'); s=p.read_text(); old='setTimeout(function(){'; assert old in s; p.write_text(s.replace(old, 'setTimeout(() => {', 1))"
+
+# P1 API/discovery/scanner wrappers. Cloned depth-1; missing tools degrade to
+# inconclusive at runtime, never "clean".
+RUN pip3 install --no-cache-dir --break-system-packages --ignore-installed schemathesis clairvoyance inql \
+    && for i in 1 2 3; do git clone --depth 1 https://github.com/dolevf/graphql-cop.git /opt/graphql-cop && break || { [ "$i" -lt 3 ] && sleep 5 || exit 1; }; done \
+    && (test ! -f /opt/graphql-cop/requirements.txt || pip3 install --no-cache-dir --break-system-packages --ignore-installed -r /opt/graphql-cop/requirements.txt) \
+    && for i in 1 2 3; do git clone --depth 1 https://github.com/codingo/NoSQLMap.git /opt/NoSQLMap && break || { [ "$i" -lt 3 ] && sleep 5 || exit 1; }; done \
+    && (test ! -f /opt/NoSQLMap/requirements.txt || pip3 install --no-cache-dir --break-system-packages -r /opt/NoSQLMap/requirements.txt)
 
 ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
 

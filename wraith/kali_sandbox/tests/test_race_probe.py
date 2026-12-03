@@ -393,3 +393,90 @@ class TestTimingAgainstLiveTarget:
         if result.reached_count:
             assert result.median_elapsed_ms is not None
             assert isinstance(result.median_elapsed_ms, (int, float))
+
+
+class TestThresholdTokenRefresh:
+    @pytest.mark.asyncio
+    async def test_each_attempt_uses_a_fresh_token(self, monkeypatch):
+        from mcp_servers.http_probe_server import ProbeCapture
+
+        seen = []
+        token_number = {"n": 0}
+
+        async def fake_probe(**kw):
+            seen.append(kw)
+            if kw["url"].endswith("/form"):
+                token_number["n"] += 1
+                return ProbeCapture(
+                    request_url=kw["url"], status_code=200,
+                    reached_target=True,
+                    response_body=(
+                        '<input type="hidden" name="user_token" '
+                        f'value="tok{token_number["n"]}">'))
+            return ProbeCapture(
+                request_url=kw["url"], status_code=200,
+                reached_target=True, response_body="bad password")
+
+        monkeypatch.setattr(srv, "probe", fake_probe)
+        sweep = await srv.threshold(
+            "http://target.test/login?username=u&password=bad",
+            method="GET", count=3, interval=0,
+            token_url="http://target.test/form",
+            token_field="user_token", token_location="query",
+        )
+        assert sweep.token_refreshed_count == 3
+        assert sweep.token_failure_count == 0
+        urls = [c["request_url"] for c in sweep.captures]
+        assert all("user_token=tok" in url for url in urls)
+        assert len(set(urls)) == 3
+
+    @pytest.mark.asyncio
+    async def test_a_missing_token_is_counted_and_not_sent(self, monkeypatch):
+        from mcp_servers.http_probe_server import ProbeCapture
+
+        calls = []
+
+        async def fake_probe(**kw):
+            calls.append(kw)
+            if kw["url"].endswith("/form"):
+                return ProbeCapture(
+                    request_url=kw["url"], status_code=200,
+                    reached_target=True, response_body="no token here")
+            return ProbeCapture(
+                request_url=kw["url"], status_code=200,
+                reached_target=True, response_body="bad password")
+
+        monkeypatch.setattr(srv, "probe", fake_probe)
+        sweep = await srv.threshold(
+            "http://target.test/login", method="GET", count=3, interval=0,
+            token_url="http://target.test/form", token_field="user_token",
+        )
+        assert sweep.token_failure_count == 3
+        assert sweep.token_refreshed_count == 0
+        assert len([c for c in calls if c["url"].endswith("/form")]) == 3
+        assert len(sweep.captures) == 3
+
+    @pytest.mark.asyncio
+    async def test_identity_cookies_are_merged_with_probe_cookies(self, monkeypatch):
+        from mcp_servers.http_probe_server import ProbeCapture
+
+        headers = []
+
+        async def fake_probe(**kw):
+            headers.append(dict(kw.get("headers") or {}))
+            return ProbeCapture(
+                request_url=kw["url"], status_code=200, reached_target=True,
+                response_body="ok")
+
+        monkeypatch.setattr(srv, "probe", fake_probe)
+        await srv.timing(
+            "http://target.test/blind", method="GET", repeats=2, interval=0,
+            headers={"Cookie": "id=payload", "Host": "dvwa.local"},
+            identities=[{"label": "user_a",
+                         "headers": {"Cookie": "PHPSESSID=s; security=high"}}],
+            identity="user_a",
+        )
+        cookie = {part.split("=", 1)[0]: part.split("=", 1)[1]
+                  for part in headers[0]["Cookie"].split("; ")}
+        assert cookie == {
+            "id": "payload", "PHPSESSID": "s", "security": "high"}

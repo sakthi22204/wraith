@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Dict, List, Optional
 from urllib.parse import urlparse, urlsplit
 from fastapi import HTTPException
-from .schemas import ReconRequest, ReconSessionStatus, ToolStatus, ToolResults, HostResult
+from .schemas import ReconRequest, ReconSessionStatus, ToolStatus, ToolResults, HostResult, EndpointResult, ParameterResult
 from .tools.subfinder import SubfinderTool
 from .tools.httpx_probe import HttpxProbeTool
 from .tools.katana import KatanaTool
@@ -29,8 +29,10 @@ from .tools.cloud_enum import CloudEnumTool
 from .tools.js_routes import JsRoutesTool
 from .tools.base import host_from_domain, target_url
 from .graph_client import graph_client
+from .forms import extract_forms
 from .scope_sync import ScopeReconciliationError, _scope_host, fetch_roe_rules, reconcile
 from .config import settings
+from .redaction import redact_text, redact_detail
 
 
 def _authority_of(url: str) -> str:
@@ -206,7 +208,7 @@ class ReconOrchestrator:
         try:
             await graph_client.update_recon_session(session_id, "running")
         except Exception as e:
-            print(f"Failed to update recon session {session_id} to running: {type(e).__name__}: {e}")
+            print(f"Failed to update recon session {session_id} to running: {type(e).__name__}: {redact_text(e)}")
 
         graph_session_id = None
         # Register session in graph_db
@@ -214,7 +216,7 @@ class ReconOrchestrator:
             graph_session = await graph_client.create_scan_session(investigation_id)
             graph_session_id = graph_session["id"]
         except Exception as e:
-            print(f"Failed to register session in graph_db for session {session_id}: {type(e).__name__}: {e}")
+            print(f"Failed to register session in graph_db for session {session_id}: {type(e).__name__}: {redact_text(e)}")
 
         # Core base tools run initially.
         # dnsx and tlsx belong here: both are passive (DNS queries and a single
@@ -298,6 +300,11 @@ class ReconOrchestrator:
         auth_obj = self._auth.get(session_id)
         recon_auth = auth_obj.dict() if hasattr(auth_obj, "dict") else auth_obj
         for domain in domains:
+            stamp = datetime.utcnow().strftime('%H:%M:%S')
+            self.sessions[session_id].logs.append(
+                f"[{stamp}] Domain {domain} auth present: {bool(recon_auth and (recon_auth.get('cookies') or recon_auth.get('headers')))}."
+            )
+            await self._seed_authenticated_dvwa(session_id, investigation_id, domain, recon_auth)
             domain_base_tools = [
                 tool for tool in base_tools
                 if session.tool_statuses[f"{tool.name}:{domain}"] != ToolStatus.SKIPPED
@@ -313,7 +320,7 @@ class ReconOrchestrator:
                             await self._evaluate_conditional_triggers(session_id, investigation_id, d_domain, t_tool, queued_keys, running_tasks)
                         return success
                     except Exception as e:
-                        print(f"Task {t_tool.name} failed: {e}")
+                        print(f"Task {t_tool.name} failed: {redact_text(e)}")
                         return False
 
                 wrapper_task = asyncio.create_task(wait_and_trigger(t, tool, domain))
@@ -376,7 +383,7 @@ class ReconOrchestrator:
         # permission that covers remote hosts under an ROE does not extend to
         # exploitation.
         if any(self._is_local_target(d) for d in domains):
-            await self._auto_validate_local(session, investigation_id, domains)
+            await self._auto_validate_local(session_id, session, investigation_id, domains)
 
         session.logs.append(f"[{datetime.utcnow().strftime('%H:%M:%S')}] Automatic recon workflow finished with status: {session.status}")
 
@@ -384,7 +391,7 @@ class ReconOrchestrator:
             try:
                 await graph_client.update_scan_session(graph_session_id, session.status)
             except Exception as e:
-                print(f"Failed to update session status in graph_db: {type(e).__name__}: {e}")
+                print(f"Failed to update session status in graph_db: {type(e).__name__}: {redact_text(e)}")
 
         # Final update to ReconSession in graph_db
         max_attempts = 3
@@ -406,10 +413,10 @@ class ReconOrchestrator:
                 if attempt == max_attempts:
                     import logging
                     logging.getLogger("recon_orchestrator").error(
-                        f"CRITICAL ERROR: Failed to update recon session {session_id} in graph_db after {max_attempts} attempts: {type(e).__name__}: {e}"
+                        f"CRITICAL ERROR: Failed to update recon session {session_id} in graph_db after {max_attempts} attempts: {type(e).__name__}: {redact_text(str(e))}"
                     )
                 else:
-                    print(f"Failed to update recon session {session_id} in graph_db on attempt {attempt}/{max_attempts}: {type(e).__name__}: {e}. Retrying in {delay}s...")
+                    print(f"Failed to update recon session {session_id} in graph_db on attempt {attempt}/{max_attempts}: {type(e).__name__}: {redact_text(e)}. Retrying in {delay}s...")
                     await asyncio.sleep(delay)
                     delay *= 2
 
@@ -484,7 +491,7 @@ class ReconOrchestrator:
                 {"extra_urls_override": extra_urls} if extra_urls is not None else {}
             )
             recon_auth = None
-            req = self.sessions.get(session_id).auth if session_id in self.sessions else None
+            req = self._auth.get(session_id)
             if req:
                 recon_auth = req.dict() if hasattr(req, "dict") else req
             t = asyncio.create_task(
@@ -496,7 +503,7 @@ class ReconOrchestrator:
                     await self._evaluate_conditional_triggers(session_id, investigation_id, domain, tool, queued_keys, running_tasks)
                 return success
             except Exception as e:
-                print(f"Task {tool_key} failed: {e}")
+                print(f"Task {tool_key} failed: {redact_text(e)}")
                 return False
 
         # 1. WordPress detection (Trigger WPScan)
@@ -838,12 +845,25 @@ class ReconOrchestrator:
                 seen_ports.add(key)
                 acc.ports.append(port)
 
-        seen_endpoints = {(e.host, e.url, e.method) for e in acc.endpoints}
+        seen_endpoints = {
+            (e.host, e.url, e.method): e for e in acc.endpoints
+        }
         for endpoint in results.endpoints:
             key = (endpoint.host, endpoint.url, endpoint.method)
-            if key not in seen_endpoints:
-                seen_endpoints.add(key)
+            existing = seen_endpoints.get(key)
+            if existing is None:
+                seen_endpoints[key] = endpoint
                 acc.endpoints.append(endpoint)
+                continue
+            seen_params = {
+                (p.name, p.location) for p in existing.parameters
+            }
+            for parameter in endpoint.parameters:
+                param_key = (parameter.name, parameter.location)
+                if param_key in seen_params:
+                    continue
+                seen_params.add(param_key)
+                existing.parameters.append(parameter)
 
         # A widening pass re-matches the same template at the same URL, so key
         # on the pair that identifies the issue rather than the whole object.
@@ -1028,11 +1048,11 @@ class ReconOrchestrator:
                     self.sessions[session_id].logs.append(
                         f"[{datetime.utcnow().strftime('%H:%M:%S')}] graph push failed "
                         f"after {attempt} attempts; results are kept in the session but "
-                        f"were not persisted to the graph: {type(e).__name__}: {e}"
+                        f"were not persisted to the graph: {type(e).__name__}: {redact_text(str(e))}"
                     )
-                    print(f"Failed to push results for session {session_id} to graph after {attempt} attempts: {type(e).__name__}: {e}")
+                    print(f"Failed to push results for session {session_id} to graph after {attempt} attempts: {type(e).__name__}: {redact_text(e)}")
                 else:
-                    print(f"Failed to push results for session {session_id} to graph on attempt {attempt}/3: {type(e).__name__}: {e}. Retrying in {delay}s...")
+                    print(f"Failed to push results for session {session_id} to graph on attempt {attempt}/3: {type(e).__name__}: {redact_text(e)}. Retrying in {delay}s...")
                     await asyncio.sleep(delay)
                     delay *= 2
 
@@ -1134,6 +1154,26 @@ class ReconOrchestrator:
         for outcome in port_outcomes + endpoint_outcomes:
             if isinstance(outcome, BaseException):
                 raise outcome
+
+        parameter_jobs = []
+        seen_parameter_jobs = set()
+        for endpoint in unique(results.endpoints,
+                               lambda e: (e.host, e.url, e.method)):
+            endpoint_id = endpoint_ids.get((endpoint.host, endpoint.url, endpoint.method))
+            if not endpoint_id:
+                continue
+            for parameter in endpoint.parameters:
+                key = (endpoint_id, parameter.name, parameter.location)
+                if key in seen_parameter_jobs:
+                    continue
+                seen_parameter_jobs.add(key)
+                parameter_jobs.append((endpoint_id, parameter))
+
+        if parameter_jobs:
+            parameter_outcomes = await write_all(parameter_jobs, graph_client.upsert_parameter)
+            for outcome in parameter_outcomes:
+                if isinstance(outcome, BaseException):
+                    raise outcome
 
         # Findings last: each is attached to the endpoint it was matched at, so
         # that endpoint must already exist. A match whose URL is not in this
@@ -1255,10 +1295,10 @@ class ReconOrchestrator:
             if isinstance(investigation, dict):
                 return bool(investigation.get("aggressive", True))
         except Exception as e:
-            print(f"Could not read aggressive flag for {investigation_id}: {e}")
+            print(f"Could not read aggressive flag for {investigation_id}: {redact_text(e)}")
         return True
 
-    async def _auto_validate_local(self, session, investigation_id: str, domains: List[str]):
+    async def _auto_validate_local(self, session_id: str, session, investigation_id: str, domains: List[str]):
         """Ask the runner to drain deterministic candidates for a local target.
 
         Never raises: recon already succeeded, and a validation pass that could
@@ -1270,6 +1310,11 @@ class ReconOrchestrator:
         url = f"{settings.RUNNER_URL.rstrip('/')}/investigations/{investigation_id}/auto-validate"
         headers = {"Authorization": f"Bearer {settings.RUNNER_ADMIN_TOKEN}",
                    "Content-Type": "application/json"}
+        payload = {"max_candidates": 25}
+        auth_obj = self._auth.get(session_id)
+        recon_auth = auth_obj.dict() if hasattr(auth_obj, "dict") else auth_obj
+        if recon_auth and (recon_auth.get("cookies") or recon_auth.get("headers")):
+            payload["auth"] = {"headers": recon_auth.get("headers") or {}, "cookies": recon_auth.get("cookies") or {}}
         stamp = datetime.utcnow().strftime('%H:%M:%S')
 
         # Recon is the hardest load the target sees, and a container that was
@@ -1288,7 +1333,7 @@ class ReconOrchestrator:
 
         try:
             async with httpx.AsyncClient(timeout=600) as client:
-                resp = await client.post(url, headers=headers, json={"max_candidates": 25})
+                resp = await client.post(url, headers=headers, json=payload)
             if resp.status_code != 200:
                 session.logs.append(
                     f"[{stamp}] Deterministic validation did not start: runner "
@@ -1299,7 +1344,7 @@ class ReconOrchestrator:
         except Exception as e:
             session.logs.append(
                 f"[{stamp}] Deterministic validation did not start: "
-                f"{type(e).__name__}: {e}"
+                f"{type(e).__name__}: {redact_text(str(e))}"
             )
             return
 
@@ -1318,6 +1363,156 @@ class ReconOrchestrator:
             f"{', '.join(f'{k}={v}' for k, v in by_verdict.items()) or 'none'}"
             + (f"; {len(data['dropped_undecidable'])} candidate(s) dropped as "
                f"undecidable" if data.get("dropped_undecidable") else "")
+        )
+
+    async def _seed_authenticated_dvwa(self, session_id: str, investigation_id: str,
+                                       domain: str, auth: Optional[dict]) -> None:
+        stamp = datetime.utcnow().strftime('%H:%M:%S')
+        host = (host_from_domain(domain) or domain).lower()
+        if "dvwa" not in host:
+            return
+        if not auth or not (auth.get("cookies") or auth.get("headers")):
+            self.sessions[session_id].logs.append(f"[{stamp}] DVWA auth seed: skipped (no auth).")
+            return
+        self.sessions[session_id].logs.append(f"[{stamp}] DVWA auth seed: starting for {domain}.")
+        base = target_url(domain).rstrip("/")
+        seeds = [f"{base}/index.php", f"{base}/setup.php", f"{base}/security.php"]
+        headers = dict((auth.get("headers") or {}))
+        cookies = auth.get("cookies") or {}
+        if cookies:
+            cookie_val = "; ".join(f"{k}={v}" for k, v in cookies.items() if k and v is not None)
+            if cookie_val:
+                headers["Cookie"] = cookie_val
+        found: List[str] = []
+        stamp = datetime.utcnow().strftime('%H:%M:%S')
+        try:
+            import httpx
+            from .tools.base import absolute_url
+            async with httpx.AsyncClient(timeout=15, follow_redirects=True, verify=False) as client:
+                for seed in seeds:
+                    body = ""
+                    ok = False
+                    last_status = None
+                    last_url = ""
+                    for host_hdr in [None, "localhost", "127.0.0.1"]:
+                        req_headers = dict(headers)
+                        if host_hdr:
+                            req_headers["Host"] = host_hdr
+                        try:
+                            r = await client.get(seed, headers=req_headers)
+                        except Exception as e:
+                            last_status = f"err:{type(e).__name__}"
+                            continue
+                        last_status = r.status_code
+                        last_url = str(r.url)
+                        if r.status_code >= 400:
+                            continue
+                        body = r.text or ""
+                        if "login.php" in str(r.url) and "logout" not in body.lower():
+                            continue
+                        ok = True
+                        break
+                    if not ok:
+                        self.sessions[session_id].logs.append(
+                            f"[{stamp}] DVWA auth seed: {seed} not usable status={last_status} url={last_url[:120]}"
+                        )
+                        continue
+                    hrefs = re.findall(r'''(?:href|action)=["']([^"'#>]+)''', body, re.I)
+                    vuln_hrefs = [h for h in hrefs if "vulnerabilities" in h.lower()]
+                    self.sessions[session_id].logs.append(
+                        f"[{stamp}] DVWA auth seed: {seed} ok hrefs={len(hrefs)} vuln_hrefs={len(vuln_hrefs)}"
+                    )
+                    for href in hrefs:
+                        if href.startswith(("http://", "https://", "//")):
+                            abs_url = absolute_url(href, seed)
+                        else:
+                            from urllib.parse import urljoin
+                            abs_url = urljoin(seed, href)
+                        if not abs_url:
+                            continue
+                        if (host_from_domain(abs_url) or "").lower() != host:
+                            continue
+                        if "/vulnerabilities/" in abs_url or abs_url.rstrip("/").endswith("/index.php"):
+                            found.append(abs_url.split("#", 1)[0])
+        except Exception as e:
+            self.sessions[session_id].logs.append(
+                f"[{stamp}] DVWA auth seed failed: {type(e).__name__}: {redact_text(str(e))}"
+            )
+            return
+        uniq = []
+        seen = set()
+        for u in found:
+            if u not in seen:
+                seen.add(u)
+                uniq.append(u)
+        if not uniq:
+            self.sessions[session_id].logs.append(
+                f"[{stamp}] DVWA auth seed: no authenticated vulnerability links discovered."
+            )
+            return
+        results = ToolResults()
+        for u in uniq[:80]:
+            results.endpoints.append(EndpointResult(
+                host=host_from_domain(u) or host,
+                url=u,
+                method="GET",
+                source_tool="auth_seed",
+            ))
+        form_count = 0
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=15, follow_redirects=True, verify=False) as client:
+                for u in [u for u in uniq[:80] if "/vulnerabilities/" in u]:
+                    body = ""
+                    for host_hdr in [None, "localhost", "127.0.0.1"]:
+                        req_headers = dict(headers)
+                        if host_hdr:
+                            req_headers["Host"] = host_hdr
+                        try:
+                            r = await client.get(u, headers=req_headers)
+                        except Exception:
+                            continue
+                        if r.status_code >= 400:
+                            continue
+                        candidate_body = r.text or ""
+                        if "login.php" in str(r.url) and "logout" not in candidate_body.lower():
+                            continue
+                        body = candidate_body
+                        break
+                    if not body:
+                        continue
+                    for form in extract_forms(body, u):
+                        form_host = (host_from_domain(form.url) or "").lower()
+                        if form_host and form_host != host:
+                            continue
+                        results.endpoints.append(EndpointResult(
+                            host=form_host or host,
+                            url=form.url,
+                            method=form.method,
+                            source_tool="form_seed",
+                            parameters=[
+                                ParameterResult(
+                                    name=p.name,
+                                    location=p.location,
+                                    param_type=p.param_type,
+                                    example_value=p.example_value,
+                                )
+                                for p in form.parameters
+                            ],
+                        ))
+                        form_count += 1
+        except Exception as e:
+            self.sessions[session_id].logs.append(
+                f"[{stamp}] DVWA form seed failed: {type(e).__name__}: {redact_text(str(e))}"
+            )
+        if form_count:
+            self.sessions[session_id].logs.append(
+                f"[{stamp}] DVWA form seed: added parameter metadata from {form_count} form(s)."
+            )
+        self._merge_results(session_id, results)
+        await self._push_to_graph_safe(session_id, investigation_id, results)
+        self.sessions[session_id].logs.append(
+            f"[{stamp}] DVWA auth seed: added {len(results.endpoints)} authenticated endpoint(s)."
         )
 
     @staticmethod
@@ -1370,9 +1565,9 @@ class ReconOrchestrator:
                 try:
                     await self._create_roe_rule(investigation_id, d, "allow", aggressive)
                 except Exception as e:
-                    print(f"Failed to create ROE rule for {d}: {e}")
+                    print(f"Failed to create ROE rule for {d}: {redact_text(e)}")
         except Exception as e:
-            print(f"Failed to ensure ROE rules: {e}")
+            print(f"Failed to ensure ROE rules: {redact_text(e)}")
 
     async def _create_roe_rule(self, investigation_id: str, pattern: str, rule_type: str, allow_aggressive: bool):
         import httpx
@@ -1392,7 +1587,7 @@ class ReconOrchestrator:
             scope_domains = await graph_client.get_program_scope(request.investigation_id)
             normalized_scope = [self.normalize_domain(d) for d in scope_domains]
         except Exception as e:
-            raise HTTPException(status_code=400, detail=f"Could not fetch program scope: {e}")
+            raise HTTPException(status_code=400, detail=f"Could not fetch program scope: {redact_detail(e)}")
 
         # Ensure ROE rules exist for scope domains (auto-sync)
         try:
@@ -1502,13 +1697,16 @@ class ReconOrchestrator:
 
         # Check for existing running session for same investigation and exact domains
         try:
+            has_auth = bool(request.auth and (request.auth.cookies or request.auth.headers))
             existing_sessions = await graph_client.list_recon_sessions(request.investigation_id)
             for s in existing_sessions:
                 if s["status"] in ["running", "accepted"] and set(s["domains"]) == set(normalized_requested):
+                    if has_auth:
+                        continue
                     print(f"Deduplicating recon session for investigation {request.investigation_id}")
                     return {"session_id": s["id"], "duplicate_of": s["id"]}
         except Exception as e:
-            print(f"Failed to check for existing sessions: {e}")
+            print(f"Failed to check for existing sessions: {redact_text(e)}")
 
         session_id = str(uuid.uuid4())
         tool_statuses = {}
@@ -1529,13 +1727,24 @@ class ReconOrchestrator:
         try:
             await graph_client.create_recon_session(session_id, request.investigation_id, normalized_requested, "accepted")
         except Exception as e:
-            print(f"Warning: Failed to persist recon session {session_id} to graph_db: {type(e).__name__}: {e}")
+            print(f"Warning: Failed to persist recon session {session_id} to graph_db: {type(e).__name__}: {redact_text(e)}")
 
         # Make the ROE aggressive allowance (if any) visible to run_session and
         # the conditional triggers, which key off _aggressive_allowed.
         self._aggressive_rules[session_id] = aggressive_patterns
         self._session_tools[session_id] = selected_tools
-        self._auth[session_id] = request.auth
+        raw_auth = request.auth.model_dump() if request.auth else None
+        if raw_auth and (raw_auth.get('cookies') or raw_auth.get('headers')):
+            self._auth[session_id] = request.auth
+            has_auth = True
+            auth_keys = len(raw_auth.get('cookies') or {}) + len(raw_auth.get('headers') or {})
+        else:
+            self._auth[session_id] = request.auth
+            has_auth = bool(request.auth and (request.auth.cookies or request.auth.headers))
+            auth_keys = len((request.auth.cookies or {})) + len((request.auth.headers or {})) if request.auth else 0
+        self.sessions[session_id].logs.append(
+            f"[{datetime.utcnow().strftime('%H:%M:%S')}] Auth config received: {has_auth} ({auth_keys} field(s)); raw={bool(raw_auth and (raw_auth.get('cookies') or raw_auth.get('headers')))}."
+        )
 
         # Start background task with normalized domains
         asyncio.create_task(self.run_session(session_id, request.investigation_id, normalized_requested))

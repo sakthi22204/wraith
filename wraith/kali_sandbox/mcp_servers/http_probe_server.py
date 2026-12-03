@@ -30,7 +30,7 @@ import ssl
 import time
 from contextvars import ContextVar
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import httpx
 from pydantic import BaseModel, Field
@@ -356,6 +356,9 @@ class ProbeThreshold(BaseModel):
     throttled_count: int = 0
     throttle_statuses: List[int] = Field(default_factory=list)
     rate_limited: bool = False
+    token_url: str = ""
+    token_refreshed_count: int = 0
+    token_failure_count: int = 0
     identity: str = ""
     identities_used: List[str] = Field(default_factory=list)
 
@@ -567,6 +570,112 @@ def _scrub_identity_headers(capture: Dict[str, Any], identity_label: str) -> Dic
             out["request_headers"] = {k: "[REDACTED]" for k in headers}
     out["identity"] = identity_label
     return out
+
+
+def _merge_cookie_header(first: str, second: str) -> str:
+    parts: List[str] = []
+    seen: Dict[str, int] = {}
+    for source in (first, second):
+        for part in (source or "").split(";"):
+            part = part.strip()
+            if not part:
+                continue
+            name = part.split("=", 1)[0].strip()
+            if name in seen:
+                parts[seen[name]] = part
+            else:
+                seen[name] = len(parts)
+                parts.append(part)
+    return "; ".join(parts)
+
+
+def _merge_identity_headers(headers: Dict[str, str],
+                            identity_headers: Dict[str, str]) -> Dict[str, str]:
+    out = dict(headers or {})
+    identity = dict(identity_headers or {})
+    cookie_key = next((k for k in out if str(k).lower() == "cookie"), None)
+    identity_cookie = next(
+        (v for k, v in identity.items() if str(k).lower() == "cookie"), None)
+    for name, value in identity.items():
+        if str(name).lower() == "cookie":
+            continue
+        out[name] = value
+    if identity_cookie:
+        if cookie_key:
+            out[cookie_key] = _merge_cookie_header(out[cookie_key], identity_cookie)
+        else:
+            out["Cookie"] = identity_cookie
+    return out
+
+
+def _extract_named_token(body: str, field: str) -> Optional[str]:
+    if not body or not field:
+        return None
+    try:
+        parsed = json.loads(body)
+    except Exception:
+        parsed = None
+    if isinstance(parsed, dict) and field in parsed:
+        return str(parsed[field])
+    patterns = (
+        rf'name=["\']{re.escape(field)}["\'][^>]*value=["\']([^"\']+)["\']',
+        rf'value=["\']([^"\']+)["\'][^>]*name=["\']{re.escape(field)}["\']',
+    )
+    for pattern in patterns:
+        match = re.search(pattern, body, re.I)
+        if match:
+            return match.group(1)
+    return None
+
+
+def _inject_token(url: str, body, headers: Dict[str, str], field: str,
+                  value: str, location: str, header_name: Optional[str]) -> tuple:
+    out_headers = dict(headers or {})
+    out_body = body
+    out_url = url
+    if location == "header":
+        out_headers[header_name or field] = value
+        return out_url, out_body, out_headers
+    if location == "query":
+        parsed = urlparse(url)
+        pairs = parse_qsl(parsed.query, keep_blank_values=True)
+        injected = False
+        for index, (name, _old) in enumerate(pairs):
+            if name == field:
+                pairs[index] = (name, value)
+                injected = True
+                break
+        if not injected:
+            pairs.append((field, value))
+        out_url = urlunparse(parsed._replace(query=urlencode(pairs)))
+        return out_url, out_body, out_headers
+    if out_body is None:
+        out_body = ""
+    if isinstance(out_body, (dict, list)):
+        try:
+            out_body = json.dumps(out_body)
+        except Exception:
+            out_body = str(out_body)
+    if isinstance(out_body, str) and out_body.strip().startswith(("{", "[")):
+        try:
+            parsed = json.loads(out_body)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict):
+            parsed[field] = value
+            out_body = json.dumps(parsed)
+            return out_url, out_body, out_headers
+    pairs = parse_qsl(out_body, keep_blank_values=True)
+    injected = False
+    for index, (name, _old) in enumerate(pairs):
+        if name == field:
+            pairs[index] = (name, value)
+            injected = True
+            break
+    if not injected:
+        pairs.append((field, value))
+    out_body = urlencode(pairs)
+    return out_url, out_body, out_headers
 
 
 def _merge_variant(baseline: Dict[str, Any], variant: ProbeVariant) -> Dict[str, Any]:
@@ -829,6 +938,19 @@ class HttpProbeServer(BaseSecurityServer):
                 resp = await _request_with_retry(
                     client, method, url, req_headers, req_body
                 )
+                if resp.status_code == 400:
+                    host = (urlparse(url).hostname or "").lower()
+                    if host in {"dvwa_local", "dvwa", "localhost", "127.0.0.1"} or host.endswith(".local"):
+                        for host_hdr in ("localhost", "127.0.0.1"):
+                            alt_headers = dict(req_headers or {})
+                            alt_headers["Host"] = host_hdr
+                            alt_resp = await _request_with_retry(
+                                client, method, url, alt_headers, req_body
+                            )
+                            if alt_resp.status_code != 400:
+                                resp = alt_resp
+                                req_headers = alt_headers
+                                break
                 if follow_redirects:
                     resp = await self._follow(
                         client, resp, method, req_headers, req_body,
@@ -890,11 +1012,12 @@ class HttpProbeServer(BaseSecurityServer):
                 error=f"connect_error: {e}",
             )
         except Exception as e:
+            from mcp_servers.common.redaction import redact_text
             capture = ProbeCapture(
                 request_url=url, request_method=method, request_headers=req_headers,
                 request_body=req_body, reached_target=False,
                 elapsed_ms=round((time.perf_counter() - started) * 1000, 2),
-                error=f"{type(e).__name__}: {e}",
+                error=redact_text(f"{type(e).__name__}: {e}"),
             )
 
         # Redact before this leaves the sandbox: evidence must never carry
@@ -961,7 +1084,8 @@ class HttpProbeServer(BaseSecurityServer):
 
         baseline_headers = dict(headers or {})
         if baseline_label:
-            baseline_headers.update(registry[baseline_label].headers)
+            baseline_headers = _merge_identity_headers(
+                baseline_headers, registry[baseline_label].headers)
 
         baseline_spec = {
             "url": url,
@@ -1122,7 +1246,8 @@ class HttpProbeServer(BaseSecurityServer):
         if label:
             # Applied last, so a caller-supplied header cannot override the
             # credential the burst is supposed to be acting with.
-            burst_headers.update(registry[label].headers)
+            burst_headers = _merge_identity_headers(
+                burst_headers, registry[label].headers)
 
         captures = await asyncio.gather(*(
             self.probe(
@@ -1170,6 +1295,13 @@ class HttpProbeServer(BaseSecurityServer):
         interval: float = THRESHOLD_INTERVAL,
         identities: Optional[List[Identity]] = None,
         identity: Optional[str] = None,
+        token_url: Optional[str] = None,
+        token_method: str = "GET",
+        token_headers: Optional[Dict[str, str]] = None,
+        token_body=None,
+        token_field: str = "user_token",
+        token_location: str = "body",
+        token_header: Optional[str] = None,
     ) -> ProbeThreshold:
         """Send one request ``count`` times in sequence and record where throttling starts.
 
@@ -1178,6 +1310,12 @@ class HttpProbeServer(BaseSecurityServer):
         refusal. Requests are deliberately *not* concurrent: a rate limiter
         counts arrivals over a window, and a simultaneous burst measures a
         different property than the one under test.
+
+        When ``token_url`` is set, each attempt first fetches a fresh token and
+        injects it into the request. That makes a token-protected login flow
+        testable without reusing a single-use CSRF token, and the returned
+        ``token_refreshed_count`` keeps a stale-token run from reading as a
+        missing rate limit.
         """
         url = self._validate_url(url)
         method = self._validate_method(method)
@@ -1188,18 +1326,70 @@ class HttpProbeServer(BaseSecurityServer):
         # sweep cannot silently take hours.
         interval = max(0.0, min(float(interval), 5.0))
 
+        if token_location not in {"body", "query", "header"}:
+            raise ValueError("token_location must be body, query or header")
+        token_origin = None
+        token_request_url = None
+        if token_url:
+            token_request_url = self._validate_url(token_url)
+            token_origin = urlparse(token_request_url)
+            parsed_target = urlparse(url)
+            if (token_origin.scheme, token_origin.netloc) != (
+                    parsed_target.scheme, parsed_target.netloc):
+                raise ValueError("token_url must be on the target's origin")
+            token_method = self._validate_method(token_method)
+            if not token_field or not isinstance(token_field, str):
+                raise ValueError("token_field must be a non-empty string")
+
         registry, label = self._identity_registry(identities, identity)
         request_headers = dict(headers or {})
         if label:
-            request_headers.update(registry[label].headers)
+            request_headers = _merge_identity_headers(
+                request_headers, registry[label].headers)
 
         captures: List[Dict[str, Any]] = []
         statuses: List[int] = []
         throttled_at = 0
+        token_refreshed_count = 0
+        token_failure_count = 0
         for index in range(count):
+            attempt_url = url
+            attempt_body = body
+            attempt_headers = dict(request_headers)
+            if token_request_url:
+                fetch_headers = dict(token_headers or request_headers)
+                if label:
+                    fetch_headers = _merge_identity_headers(
+                        fetch_headers, registry[label].headers)
+                fetch = await self.probe(
+                    url=token_request_url, method=token_method,
+                    headers=fetch_headers, body=token_body,
+                    timeout=timeout, follow_redirects=follow_redirects,
+                )
+                token = _extract_named_token(
+                    fetch.response_body or "", token_field)
+                if not token:
+                    token_failure_count += 1
+                    captures.append({
+                        "request_url": token_request_url,
+                        "request_method": token_method,
+                        "status_code": fetch.status_code,
+                        "response_body": fetch.response_body,
+                        "reached_target": fetch.reached_target,
+                        "token_error": "token_not_found",
+                        "identity": label,
+                    })
+                    if index + 1 < count and interval:
+                        await asyncio.sleep(interval)
+                    continue
+                token_refreshed_count += 1
+                attempt_url, attempt_body, attempt_headers = _inject_token(
+                    attempt_url, attempt_body, attempt_headers, token_field,
+                    token, token_location, token_header)
             capture = await self.probe(
-                url=url, method=method, headers=dict(request_headers), body=body,
-                timeout=timeout, follow_redirects=follow_redirects,
+                url=attempt_url, method=method, headers=attempt_headers,
+                body=attempt_body, timeout=timeout,
+                follow_redirects=follow_redirects,
             )
             captures.append(_scrub_identity_headers(capture.model_dump(), label))
             status = capture.status_code
@@ -1222,6 +1412,9 @@ class HttpProbeServer(BaseSecurityServer):
             throttled_count=len(throttled),
             throttle_statuses=throttled,
             rate_limited=bool(throttled),
+            token_url=token_request_url or "",
+            token_refreshed_count=token_refreshed_count,
+            token_failure_count=token_failure_count,
             identity=label,
             identities_used=[label] if label else [],
         )
@@ -1263,7 +1456,8 @@ class HttpProbeServer(BaseSecurityServer):
         registry, label = self._identity_registry(identities, identity)
         request_headers = dict(headers or {})
         if label:
-            request_headers.update(registry[label].headers)
+            request_headers = _merge_identity_headers(
+                request_headers, registry[label].headers)
 
         captures: List[Dict[str, Any]] = []
         samples: List[float] = []
@@ -2042,6 +2236,13 @@ class HttpProbeServer(BaseSecurityServer):
             interval: float = THRESHOLD_INTERVAL,
             identities: Optional[List[Identity]] = None,
             identity: Optional[str] = None,
+            token_url: Optional[str] = None,
+            token_method: str = "GET",
+            token_headers: Optional[Dict[str, str]] = None,
+            token_body=None,
+            token_field: str = "user_token",
+            token_location: str = "body",
+            token_header: Optional[str] = None,
             caller: Optional[str] = None,
         ) -> ProbeThreshold:
             """Send one request several times in sequence to find where throttling starts.
@@ -2066,6 +2267,10 @@ class HttpProbeServer(BaseSecurityServer):
                 url=url, method=method, headers=headers, body=body,
                 timeout=timeout, follow_redirects=follow_redirects, count=count,
                 interval=interval, identities=identities, identity=identity,
+                token_url=token_url, token_method=token_method,
+                token_headers=token_headers, token_body=token_body,
+                token_field=token_field, token_location=token_location,
+                token_header=token_header,
             )
 
         @self.mcp.tool()

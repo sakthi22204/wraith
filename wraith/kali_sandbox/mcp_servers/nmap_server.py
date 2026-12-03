@@ -3,6 +3,8 @@ import re
 from typing import List, Optional
 from .common.base_server import BaseSecurityServer
 from .common.parsers import NmapResult, NmapPort
+from .common.redaction import redact_text as _redact_tool_output
+
 
 class NmapScanType(str, enum.Enum):
     SERVICE_DETECTION = "-sV"
@@ -28,7 +30,7 @@ class NmapServer(BaseSecurityServer):
             res = await self.run_tool(cmd)
 
             if not res["success"]:
-                return NmapResult(target=target, ports=[], raw_output=res.get("error") or res.get("stderr"))
+                return NmapResult(target=target, ports=[], raw_output=_redact_tool_output(res.get("error") or res.get("stderr")))
 
             return self.parse_nmap_output(target, res["stdout"])
 
@@ -47,7 +49,7 @@ class NmapServer(BaseSecurityServer):
                     service=match.group(3),
                     version=match.group(4).strip()
                 ))
-        return NmapResult(target=target, ports=ports, raw_output=stdout)
+        return NmapResult(target=target, ports=ports, raw_output=_redact_tool_output(stdout))
 
 if __name__ == "__main__":
     server = NmapServer()

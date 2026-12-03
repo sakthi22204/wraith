@@ -71,7 +71,8 @@ class NativeHostServer(BaseSecurityServer):
                     json=job,
                 )
         except Exception as exc:
-            result["error"] = f"{type(exc).__name__}: {str(exc)[:512]}"
+            from mcp_servers.common.redaction import redact_text
+            result["error"] = redact_text(f"{type(exc).__name__}: {exc}", limit=512)
             return result
         if response.status_code != 200:
             result["error"] = f"native host bridge returned {response.status_code}"

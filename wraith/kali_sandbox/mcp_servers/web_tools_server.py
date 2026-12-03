@@ -1,4 +1,4 @@
-"""Phase 1.9 scanner toolkit: eight web scanners exposed as gated MCP tools.
+"""Phase 1.9 scanner toolkit: web scanners exposed as gated MCP tools.
 
 Each tool follows the same contract as sqlmap/nuclei in this stack:
 
@@ -17,23 +17,18 @@ not -- a tool can exit non-zero while still printing a complete clean result.
 
 import json
 import re
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
+import httpx
 from .common.base_server import BaseSecurityServer
 from .common.parsers import ScannerResult
-from .common.redaction import redact_headers, REDACTED
+from .common.redaction import redact_headers, REDACTED, redact_text
+from .common.header_proxy import HeaderInjectingProxy
 
 _SENSITIVE_OUT_RE = re.compile(r"(?i)(authorization|cookie|set-cookie|x-api-key|x-csrf-token|proxy-authorization|bearer\s+[a-z0-9._\-]+|password|secret|token|session)")
 
 
 def _redact_raw_output(text: Optional[str]) -> Optional[str]:
-    if not isinstance(text, str) or not text:
-        return text
-    redacted = re.sub(r"(?im)^(authorization|cookie|set-cookie|x-api-key|x-csrf-token|proxy-authorization):\s*.*$", r"\1: [REDACTED]", text)
-    redacted = re.sub(r"(?i)\b(bearer)\s+[A-Za-z0-9._\-]+", r"\1 [REDACTED]", redacted)
-    redacted = re.sub(r"(?i)\b(api[_-]?key|token|secret|password|passwd|session|csrf)[\"'=:\s]+[^\s,;\"']+", r"\1=[REDACTED]", redacted)
-    if len(redacted) > 8000:
-        redacted = redacted[:8000] + "...[TRUNCATED]"
-    return redacted
+    return redact_text(text)
 
 ARJUN_TIMEOUT_SECONDS = 300
 DALFOX_TIMEOUT_SECONDS = 300
@@ -205,6 +200,7 @@ DOMSCAN_FINDING_MARKERS = (
 )
 DOMSCAN_CLEAN_MARKERS = ("[+] No findings! :(",)
 DOMSCAN_SUMMARY_MARKER = "[+] There were findings for"
+DOMSCAN_NOT_MARKERS = DOMSCAN_CLEAN_MARKERS + ("No findings",)
 DOMSCAN_VERDICT_MARKERS = DOMSCAN_CLEAN_MARKERS + DOMSCAN_FINDING_MARKERS + (
     DOMSCAN_SUMMARY_MARKER,
 )
@@ -397,6 +393,47 @@ def parse_feroxbuster(combined: str) -> List[str]:
     return uniq
 
 
+
+
+def _safe_headers(headers: Optional[List[str]]) -> List[str]:
+    return [h for h in (headers or []) if h and "\n" not in h and "\r" not in h and ":" in h]
+
+
+def _headers_map(headers: Optional[List[str]]) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for h in _safe_headers(headers):
+        name, value = h.split(":", 1)
+        n = name.strip()
+        v = value.strip()
+        if n:
+            out[n] = v
+    return out
+
+
+def _cookie_string(headers: Optional[List[str]], cookies: Optional[List[str]] = None) -> Optional[str]:
+    parts: List[str] = []
+    for h in _safe_headers(headers):
+        name, value = h.split(":", 1)
+        if name.strip().lower() == "cookie" and value.strip():
+            parts.append(value.strip())
+    for c in (cookies or []):
+        if c and "\n" not in c and "\r" not in c and c.strip():
+            parts.append(c.strip())
+    if not parts:
+        return None
+    return "; ".join(parts)
+
+
+async def _with_header_proxy(headers: Optional[List[str]], cookies: Optional[List[str]], fn):
+    hdr_map = _headers_map(headers)
+    cookie = _cookie_string(headers, cookies)
+    if cookie:
+        hdr_map["Cookie"] = cookie
+    if not hdr_map:
+        return await fn(None, None)
+    async with HeaderInjectingProxy(hdr_map) as proxy:
+        env = {"HTTP_PROXY": proxy.url, "HTTPS_PROXY": proxy.url, "http_proxy": proxy.url, "https_proxy": proxy.url, "NO_PROXY": "", "no_proxy": ""}
+        return await fn(proxy, env)
 class WebToolsServer(BaseSecurityServer):
     def __init__(self):
         super().__init__("Web Tools Server")
@@ -405,7 +442,8 @@ class WebToolsServer(BaseSecurityServer):
     async def _scan(self, tool: str, target: str, cmd: List[str],
                     timeout: int, parser, verdict: Optional[Tuple[str, ...]] = None,
                     verdict_parser: Optional[Callable[[str], bool]] = None,
-                    inconclusive_parser: Optional[Callable[[str], bool]] = None
+                    inconclusive_parser: Optional[Callable[[str], bool]] = None,
+                    env: Optional[Dict[str, str]] = None,
                     ) -> ScannerResult:
         """Run a scanner and turn its output into findings.
 
@@ -417,7 +455,7 @@ class WebToolsServer(BaseSecurityServer):
         reported as inconclusive instead, which callers already treat as "no
         usable verdict" rather than "nothing found".
         """
-        res = await self.run_tool(cmd, timeout=timeout)
+        res = await self.run_tool(cmd, timeout=timeout, env=env)
         stdout = res.get("stdout") or ""
         combined = stdout + "\n" + (res.get("stderr") or "")
         if not stdout.strip():
@@ -456,15 +494,16 @@ class WebToolsServer(BaseSecurityServer):
             self.verify_caller("run_arjun", caller)
             self.validate_url(url)
             cmd = ["arjun", "-u", url]
-            if headers:
-                safe = [h for h in headers if h and "\n" not in h and "\r" not in h]
-                if safe:
-                    cmd.extend(["--headers", "\n".join(safe)])
-            return await self._scan(
-                "arjun", url, cmd, ARJUN_TIMEOUT_SECONDS,
-                parse_arjun,
-                verdict=("Parameters found:", "Found parameters:",
-                         "No parameters were discovered", "parameter detected:"))
+            safe_headers = _safe_headers(headers)
+            if safe_headers and url.lower().startswith("https://"):
+                return ScannerResult(tool="arjun", target=url, findings=[], inconclusive=True,
+                                     raw_output="arjun header injection via argv disabled for secret safety; https header injection requires tool-native secure header support")
+            async def _run(_proxy, env):
+                return await self._scan("arjun", url, cmd, ARJUN_TIMEOUT_SECONDS, parse_arjun,
+                                        verdict=("Parameters found:", "Found parameters:",
+                                                 "No parameters were discovered", "parameter detected:"),
+                                        env=env)
+            return await _with_header_proxy(safe_headers, None, _run)
 
         @self.mcp.tool()
         async def run_dalfox(url: str, headers: Optional[List[str]] = None, cookies: Optional[List[str]] = None,
@@ -479,65 +518,47 @@ class WebToolsServer(BaseSecurityServer):
             self.verify_caller("run_dalfox", caller)
             self.validate_url(url)
             cmd = ["dalfox", "scan", url, "--format", "json", "--no-color"]
-            for h in (headers or []):
-                if h and "\n" not in h and "\r" not in h:
-                    cmd.extend(["-H", h])
-            for c in (cookies or []):
-                if c and "\n" not in c and "\r" not in c:
-                    cmd.extend(["--cookies", c])
-            return await self._scan(
-                "dalfox", url, cmd,
-                DALFOX_TIMEOUT_SECONDS, parse_dalfox,
-                verdict=DALFOX_VERDICT_MARKERS,
-                verdict_parser=dalfox_reached_verdict,
-                inconclusive_parser=dalfox_is_inconclusive)
+            safe_headers = _safe_headers(headers)
+            safe_cookies = [c for c in (cookies or []) if c and "\n" not in c and "\r" not in c]
+            if (safe_headers or safe_cookies) and url.lower().startswith("https://"):
+                return ScannerResult(tool="dalfox", target=url, findings=[], inconclusive=True,
+                                     raw_output="dalfox header/cookie injection via argv disabled for secret safety; https header injection requires tool-native secure header support")
+            async def _run(_proxy, env):
+                return await self._scan("dalfox", url, cmd, DALFOX_TIMEOUT_SECONDS, parse_dalfox,
+                                        verdict=DALFOX_VERDICT_MARKERS, verdict_parser=dalfox_reached_verdict,
+                                        inconclusive_parser=dalfox_is_inconclusive, env=env)
+            return await _with_header_proxy(safe_headers, safe_cookies, _run)
 
         @self.mcp.tool()
         async def run_domscan(url: str, headers: Optional[List[str]] = None, caller: Optional[str] = None) -> ScannerResult:
+            """Scan DOM sinks with DOMscan (Headless). Supports cookie and arbitrary headers."""
             self.verify_caller("run_domscan", caller)
             self.validate_url(url)
             cmd = ["node", DOMSCAN_SCRIPT, url, "--headless", "--nosandbox", "--guessParameters"]
-            cookie_pairs = []
-            for h in (headers or []):
-                if not h or ":" not in h or "\n" in h or "\r" in h:
-                    continue
-                name, value = h.split(":", 1)
-                if name.strip().lower() == "cookie":
-                    cookie_pairs.extend([p.strip() for p in value.split(";") if p.strip() and "=" in p])
-            for c in cookie_pairs:
-                cmd.extend(["-c", c])
-            non_cookie_headers = [h for h in (headers or []) if h and ":" in h and h.split(":",1)[0].strip().lower() != "cookie"]
-            if non_cookie_headers:
+            safe_headers = _safe_headers(headers)
+            if safe_headers and url.lower().startswith("https://"):
                 return ScannerResult(tool="domscan", target=url, findings=[], inconclusive=True,
-                                     raw_output="domscan supports cookie auth but not arbitrary HTTP headers; pass Cookie header or use browser probe")
-            return await self._scan(
-                "domscan", url, cmd,
-                DOMSCAN_TIMEOUT_SECONDS, parse_domscan,
-                verdict=DOMSCAN_VERDICT_MARKERS)
+                                     raw_output="domscan header injection via argv disabled for secret safety; https header injection requires tool-native secure header support")
+            async def _run(_proxy, env):
+                res = await self._scan("domscan", url, cmd, DOMSCAN_TIMEOUT_SECONDS, parse_domscan, verdict=DOMSCAN_NOT_MARKERS, env=env)
+                res.capabilities = {"supports_cookie_auth": True, "supports_arbitrary_headers": True, "header_mode": "localhost_proxy_no_argv"}
+                return res
+            return await _with_header_proxy(safe_headers, None, _run)
 
         @self.mcp.tool()
         async def run_domdig(url: str, headers: Optional[List[str]] = None, caller: Optional[str] = None) -> ScannerResult:
             self.verify_caller("run_domdig", caller)
             self.validate_url(url)
             cmd = ["node", DOMDIG_SCRIPT, url, "-J", "-q", "-x", "5"]
-            for h in (headers or []):
-                if not h or ":" not in h or "\n" in h or "\r" in h:
-                    continue
-                name, value = h.split(":", 1)
-                n = name.strip().lower()
-                v = value.strip()
-                if not v:
-                    continue
-                if n == "cookie":
-                    for p in [x.strip() for x in v.split(";") if x.strip()]:
-                        if "=" in p:
-                            cmd.extend(["-c", p])
-                else:
-                    cmd.extend(["-E", f"{name.strip()}={v}"])
-            return await self._scan(
-                "domdig", url, cmd,
-                DOMDIG_TIMEOUT_SECONDS, parse_domdig,
-                verdict_parser=domdig_reached_verdict)
+            safe_headers = _safe_headers(headers)
+            if safe_headers and url.lower().startswith("https://"):
+                return ScannerResult(tool="domdig", target=url, findings=[], inconclusive=True,
+                                     raw_output="domdig header injection via argv disabled for secret safety; https header injection requires tool-native secure header support")
+            async def _run(_proxy, env):
+                res = await self._scan("domdig", url, cmd, DOMDIG_TIMEOUT_SECONDS, parse_domdig, verdict_parser=domdig_reached_verdict, env=env)
+                res.capabilities = {"supports_cookie_auth": True, "supports_arbitrary_headers": True, "header_mode": "localhost_proxy_no_argv"}
+                return res
+            return await _with_header_proxy(safe_headers, None, _run)
 
         @self.mcp.tool()
         async def run_corsy(url: str, headers: Optional[List[str]] = None, caller: Optional[str] = None) -> ScannerResult:
@@ -551,13 +572,13 @@ class WebToolsServer(BaseSecurityServer):
             self.verify_caller("run_corsy", caller)
             self.validate_url(url)
             cmd = ["python3", CORSY_SCRIPT, "-u", url]
-            if headers:
-                safe = [h for h in headers if h and "\n" not in h and "\r" not in h]
-                if safe:
-                    cmd.extend(["--headers", json.dumps({h.split(":",1)[0].strip(): h.split(":",1)[1].strip() for h in safe if ":" in h})])
-            return await self._scan(
-                "corsy", url, cmd,
-                CORSY_TIMEOUT_SECONDS, parse_corsy)
+            safe_headers = _safe_headers(headers)
+            if safe_headers and url.lower().startswith("https://"):
+                return ScannerResult(tool="corsy", target=url, findings=[], inconclusive=True,
+                                     raw_output="corsy header injection via argv disabled for secret safety; https header injection requires tool-native secure header support")
+            async def _run(_proxy, env):
+                return await self._scan("corsy", url, cmd, CORSY_TIMEOUT_SECONDS, parse_corsy, env=env)
+            return await _with_header_proxy(safe_headers, None, _run)
 
         @self.mcp.tool()
         async def run_ffuf(url: str, wordlist: str = "/usr/share/seclists/Discovery/Web-Content/common.txt",
@@ -568,11 +589,13 @@ class WebToolsServer(BaseSecurityServer):
                 return ScannerResult(tool="ffuf", target=url, findings=[], inconclusive=True,
                                      raw_output="ffuf requires FUZZ placeholder in url")
             cmd = ["ffuf", "-u", url, "-w", wordlist, "-of", "json", "-s", "-mc", "200,201,204,301,302,307,401,403,405,500"]
-            for h in (headers or []):
-                if h and "\n" not in h and "\r" not in h:
-                    cmd.extend(["-H", h])
-            return await self._scan("ffuf", url, cmd, FFUF_TIMEOUT_SECONDS, parse_ffuf,
-                                    verdict=("results", "url", "status"))
+            safe_headers = _safe_headers(headers)
+            if safe_headers and url.lower().startswith("https://"):
+                return ScannerResult(tool="ffuf", target=url, findings=[], inconclusive=True,
+                                     raw_output="ffuf header injection via argv disabled for secret safety; https header injection requires tool-native secure header support")
+            async def _run(_proxy, env):
+                return await self._scan("ffuf", url, cmd, FFUF_TIMEOUT_SECONDS, parse_ffuf, verdict=("results", "url", "status"), env=env)
+            return await _with_header_proxy(safe_headers, None, _run)
 
         @self.mcp.tool()
         async def run_feroxbuster(url: str, wordlist: str = "/usr/share/seclists/Discovery/Web-Content/common.txt",
@@ -581,14 +604,15 @@ class WebToolsServer(BaseSecurityServer):
             self.verify_caller("run_feroxbuster", caller)
             self.validate_url(url)
             cmd = ["feroxbuster", "-u", url, "-w", wordlist, "--silent", "--json", "-k", "-n"]
-            for h in (headers or []):
-                if h and "\n" not in h and "\r" not in h:
-                    cmd.extend(["-H", h])
-            for c in (cookies or []):
-                if c and "\n" not in c and "\r" not in c:
-                    cmd.extend(["-b", c])
-            return await self._scan("feroxbuster", url, cmd, FEROXBUSTER_TIMEOUT_SECONDS, parse_feroxbuster,
-                                    verdict=("\"type\":\"response\"", "status", "url"))
+            safe_headers = _safe_headers(headers)
+            safe_cookies = [c for c in (cookies or []) if c and "\n" not in c and "\r" not in c]
+            if (safe_headers or safe_cookies) and url.lower().startswith("https://"):
+                return ScannerResult(tool="feroxbuster", target=url, findings=[], inconclusive=True,
+                                     raw_output="feroxbuster header/cookie injection via argv disabled for secret safety; https header injection requires tool-native secure header support")
+            async def _run(_proxy, env):
+                return await self._scan("feroxbuster", url, cmd, FEROXBUSTER_TIMEOUT_SECONDS, parse_feroxbuster,
+                                        verdict=("\"type\":\"response\"", "status", "url"), env=env)
+            return await _with_header_proxy(safe_headers, safe_cookies, _run)
 
         @self.mcp.tool()
         async def run_commix(url: str, param: Optional[str] = None,
@@ -618,14 +642,15 @@ class WebToolsServer(BaseSecurityServer):
                 cmd.extend(["--method", method])
             if data:
                 cmd.extend(["--data", data])
-            for h in (headers or []):
-                if h and "\n" not in h and "\r" not in h:
-                    cmd.extend(["-H", h])
-            if cookie and "\n" not in cookie and "\r" not in cookie:
-                cmd.extend(["--cookie", cookie])
-            return await self._scan(
-                "commix", url, cmd, COMMIX_TIMEOUT_SECONDS, parse_commix,
-                verdict=COMMIX_VULNERABLE_MARKERS + COMMIX_NOT_MARKERS)
+            safe_headers = _safe_headers(headers)
+            safe_cookie = cookie if (cookie and "\n" not in cookie and "\r" not in cookie) else None
+            if (safe_headers or safe_cookie) and url.lower().startswith("https://"):
+                return ScannerResult(tool="commix", target=url, findings=[], inconclusive=True,
+                                     raw_output="commix header/cookie injection via argv disabled for secret safety; https header injection requires tool-native secure header support")
+            async def _run(_proxy, env):
+                return await self._scan("commix", url, cmd, COMMIX_TIMEOUT_SECONDS, parse_commix,
+                                        verdict=COMMIX_VULNERABLE_MARKERS + COMMIX_NOT_MARKERS, env=env)
+            return await _with_header_proxy(safe_headers, [safe_cookie] if safe_cookie else None, _run)
 
         @self.mcp.tool()
         async def run_ghauri(url: str, param: Optional[str] = None,
@@ -648,14 +673,15 @@ class WebToolsServer(BaseSecurityServer):
                 cmd.extend(["--method", method])
             if data:
                 cmd.extend(["--data", data])
-            for h in (headers or []):
-                if h and "\n" not in h and "\r" not in h:
-                    cmd.extend(["-H", h])
-            if cookie and "\n" not in cookie and "\r" not in cookie:
-                cmd.extend(["--cookie", cookie])
-            return await self._scan(
-                "ghauri", url, cmd, GHAURI_TIMEOUT_SECONDS, parse_ghauri,
-                verdict=GHAURI_NOT_MARKERS + GHAURI_VULN_MARKERS)
+            safe_headers = _safe_headers(headers)
+            safe_cookie = cookie if (cookie and "\n" not in cookie and "\r" not in cookie) else None
+            if (safe_headers or safe_cookie) and url.lower().startswith("https://"):
+                return ScannerResult(tool="ghauri", target=url, findings=[], inconclusive=True,
+                                     raw_output="ghauri header/cookie injection via argv disabled for secret safety; https header injection requires tool-native secure header support")
+            async def _run(_proxy, env):
+                return await self._scan("ghauri", url, cmd, GHAURI_TIMEOUT_SECONDS, parse_ghauri,
+                                        verdict=GHAURI_NOT_MARKERS + GHAURI_VULN_MARKERS, env=env)
+            return await _with_header_proxy(safe_headers, [safe_cookie] if safe_cookie else None, _run)
 
         @self.mcp.tool()
         async def run_jwt_tool(token: str, target: str, mode: str = "alg",
@@ -678,19 +704,35 @@ class WebToolsServer(BaseSecurityServer):
             if mode == "key" and not pubkey:
                 raise ValueError("jwt mode 'key' requires the target's public key PEM")
             self.validate_url(target)
-            cmd = ["python3", JWT_SCRIPT, token]
-            if mode == "er":
-                cmd.extend(["-M", "er"])
-            elif mode == "key":
-                cmd.extend(["-X", "k", "-pk", pubkey])
-            else:
-                cmd.extend(["-X", {"alg": "a", "none": "n"}[mode]])
-            cmd.extend(["-t", target, "-rh", f"Authorization: Bearer {token}"])
-            return await self._scan(
-                "jwt_tool", target, cmd, JWT_TIMEOUT_SECONDS, parse_jwt_tool)
+            import os, tempfile, stat
+            if target.lower().startswith("https://"):
+                return ScannerResult(tool="jwt_tool", target=target, findings=[], inconclusive=True,
+                                     raw_output="jwt_tool auth header injection via argv disabled for secret safety; https requires secure header-file/proxy support")
+            fd, token_file = tempfile.mkstemp(prefix="jwt_", suffix=".txt")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(token.strip() + "\n")
+            os.chmod(token_file, stat.S_IRUSR | stat.S_IWUSR)
+            try:
+                cmd = ["python3", JWT_SCRIPT, token_file]
+                if mode == "er":
+                    cmd.extend(["-M", "er"])
+                elif mode == "key":
+                    cmd.extend(["-X", "k", "-pk", pubkey])
+                else:
+                    cmd.extend(["-X", {"alg": "a", "none": "n"}[mode]])
+                # Inject Authorization via localhost proxy; do not pass token in argv.
+                cmd.extend(["-t", target])
+                async def _run(_proxy, env):
+                    return await self._scan("jwt_tool", target, cmd, JWT_TIMEOUT_SECONDS, parse_jwt_tool, env=env)
+                return await _with_header_proxy([f"Authorization: Bearer {token.strip()}"], None, _run)
+            finally:
+                try:
+                    os.remove(token_file)
+                except OSError:
+                    pass
 
         @self.mcp.tool()
-        async def run_nikto(url: str, headers: Optional[List[str]] = None, caller: Optional[str] = None) -> ScannerResult:
+        async def run_nikto(url: str, headers: Optional[List[str]] = None, maxtime: str = "60s", caller: Optional[str] = None) -> ScannerResult:
             """Web server scan with Nikto.
 
             Returns every `+` observation line (server header, interesting
@@ -700,12 +742,29 @@ class WebToolsServer(BaseSecurityServer):
             """
             self.verify_caller("run_nikto", caller)
             self.validate_url(url)
-            cmd = ["nikto", "-h", url, "-nointeractive", "-maxtime", "300s"]
-            for h in (headers or []):
-                if h and "\n" not in h and "\r" not in h and ":" in h:
-                    cmd.extend(["-Add-header", h])
-            return await self._scan("nikto", url, cmd, NIKTO_TIMEOUT_SECONDS, parse_nikto,
-                                    verdict=NIKTO_VERDICT_MARKERS)
+            import os, tempfile, stat
+            safe_maxtime = maxtime if isinstance(maxtime,str) and re.fullmatch(r"[0-9]{1,4}s?", maxtime) else "60s"
+            cmd = ["nikto", "-h", url, "-nointeractive", "-maxtime", safe_maxtime]
+            env: Dict[str, str] = {}
+            header_file = None
+            safe_headers = [h for h in (headers or []) if h and "\n" not in h and "\r" not in h and ":" in h]
+            if safe_headers:
+                fd, header_file = tempfile.mkstemp(prefix="nikto_hdr_", suffix=".txt")
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    for h in safe_headers:
+                        f.write(h + "\n")
+                os.chmod(header_file, stat.S_IRUSR | stat.S_IWUSR)
+                env["NIKTO_HEADERS_FILE"] = header_file
+            try:
+                res = await self._scan("nikto", url, cmd, NIKTO_TIMEOUT_SECONDS, parse_nikto, env=env or None)
+            finally:
+                if header_file:
+                    try:
+                        os.remove(header_file)
+                    except OSError:
+                        pass
+            res.capabilities = {"supports_cookie_auth": True, "supports_arbitrary_headers": True, "header_mode": "env_file_NIKTO_HEADERS_FILE"}
+            return res
 
         @self.mcp.tool()
         async def run_xsstrike(url: str, data: Optional[str] = None,
@@ -723,15 +782,329 @@ class WebToolsServer(BaseSecurityServer):
             cmd = ["xsstrike", "-u", url, "--skip"]
             if data:
                 cmd.extend(["--data", data])
-            if headers:
-                safe = [h for h in headers if h and "\n" not in h and "\r" not in h]
-                if safe:
-                    cmd.extend(["--headers"])
-                    cmd.append("\n".join(safe))
-            return await self._scan("xsstrike", url, cmd,
-                                    XSSTRIKE_TIMEOUT_SECONDS, parse_xsstrike)
+            safe_headers = _safe_headers(headers)
+            if safe_headers and url.lower().startswith("https://"):
+                return ScannerResult(tool="xsstrike", target=url, findings=[], inconclusive=True,
+                                     raw_output="xsstrike header injection via argv disabled for secret safety; https header injection requires tool-native secure header support")
+            async def _run(_proxy, env):
+                return await self._scan("xsstrike", url, cmd, XSSTRIKE_TIMEOUT_SECONDS, parse_xsstrike, env=env)
+            return await _with_header_proxy(safe_headers, None, _run)
+
+
+        @self.mcp.tool()
+        async def run_schemathesis(url: str, schema_url: str = "", headers: Optional[List[str]] = None, max_examples: int = 10, caller: Optional[str] = None) -> ScannerResult:
+            """Bounded Schemathesis API fuzzing. Schema required; never runs unbounded generation."""
+            self.verify_caller("run_schemathesis", caller)
+            self.validate_url(url)
+            schema = (schema_url or "").strip()
+            if not schema:
+                return ScannerResult(tool="schemathesis", target=url, findings=[], inconclusive=True, raw_output="schema_url required for bounded Schemathesis run")
+            self.validate_url(schema)
+            try:
+                max_examples = max(1, min(int(max_examples or 10), 25))
+            except Exception:
+                max_examples = 10
+            cmd = ["schemathesis", "run", schema, "--url", url, "--max-examples", str(max_examples), "--checks", "not_a_server_error", "--phases=examples,fuzzing"]
+            safe_headers = _safe_headers(headers)
+            if safe_headers and (url.lower().startswith("https://") or schema.lower().startswith("https://")):
+                return ScannerResult(tool="schemathesis", target=url, findings=[], inconclusive=True, raw_output="schemathesis header injection via argv disabled for secret safety; https header injection requires tool-native secure header support")
+            async def _run(_proxy, env):
+                return await self._scan("schemathesis", url, cmd, 300, parse_schemathesis, env=env)
+            return await _with_header_proxy(safe_headers, None, _run)
+
+        @self.mcp.tool()
+        async def run_graphql_cop(url: str, headers: Optional[List[str]] = None, caller: Optional[str] = None) -> ScannerResult:
+            """Run GraphQL-Cop checks (gated, redacted)."""
+            self.verify_caller("run_graphql_cop", caller)
+            self.validate_url(url)
+            import shutil, os
+            exe = shutil.which("graphql-cop") or shutil.which("graphqlcop")
+            if exe:
+                cmd = [exe, "-t", url]
+            else:
+                script = "/opt/graphql-cop/graphql-cop.py" if os.path.exists("/opt/graphql-cop/graphql-cop.py") else "/opt/graphql-cop/graphql-cop/graphql-cop.py"
+                cmd = ["python3", script, "-t", url]
+            safe_headers = _safe_headers(headers)
+            if safe_headers and url.lower().startswith("https://"):
+                return ScannerResult(tool="graphql-cop", target=url, findings=[], inconclusive=True, raw_output="graphql-cop header injection via argv disabled for secret safety; https header injection requires tool-native secure header support")
+            async def _run(_proxy, env):
+                res = await self._scan("graphql-cop", url, cmd, 180, parse_graphql_tool, env=env)
+                raw = (res.raw_output or "").lower()
+                if not res.findings and "does not seem to be running graphql" in raw:
+                    res.inconclusive = True
+                return res
+            return await _with_header_proxy(safe_headers, None, _run)
+
+        @self.mcp.tool()
+        async def run_inql(url: str, headers: Optional[List[str]] = None, caller: Optional[str] = None) -> ScannerResult:
+            """Run InQL introspection/enumeration (gated, redacted)."""
+            self.verify_caller("run_inql", caller)
+            self.validate_url(url)
+            import shutil
+            exe = shutil.which("inql")
+            import tempfile, os
+            out_dir = tempfile.mkdtemp(prefix="inql_")
+            cmd = [exe, "-t", url, "-o", out_dir] if exe else ["python3", "-m", "inql", "-t", url, "-o", out_dir]
+            safe_headers = _safe_headers(headers)
+            if safe_headers and url.lower().startswith("https://"):
+                return ScannerResult(tool="inql", target=url, findings=[], inconclusive=True, raw_output="inql header injection via argv disabled for secret safety; https header injection requires tool-native secure header support")
+            async def _run(_proxy, env):
+                try:
+                    res = await self._scan("inql", url, cmd, 180, parse_graphql_tool, env=env)
+                    raw = (res.raw_output or "").lower()
+                    if "usage: inql" in raw and "traceback" not in raw and not res.findings:
+                        res.inconclusive = True
+                    # inql can throw internal traceback when endpoint is not graphql; treat as inconclusive, not vuln finding.
+                    if not res.inconclusive and ("json object must be str" in raw or "unsupported method ('post')" in raw or "http error 501" in raw):
+                        # endpoint likely not graphql/introspection-capable for inql mode
+                        res.inconclusive = True
+                        res.findings = []
+                    return res
+                finally:
+                    try:
+                        import shutil as _sh
+                        _sh.rmtree(out_dir, ignore_errors=True)
+                    except Exception:
+                        pass
+            return await _with_header_proxy(safe_headers, None, _run)
+
+        @self.mcp.tool()
+        async def run_clairvoyance(url: str, headers: Optional[List[str]] = None, caller: Optional[str] = None) -> ScannerResult:
+            """Run Clairvoyance GraphQL schema reconstruction (gated, redacted)."""
+            self.verify_caller("run_clairvoyance", caller)
+            self.validate_url(url)
+            import shutil, tempfile, os, json as _json, asyncio
+            out_fd, out_path = tempfile.mkstemp(prefix="clairvoyance_", suffix=".json")
+            os.close(out_fd)
+            try:
+                os.remove(out_path)
+            except OSError:
+                pass
+            exe = shutil.which("clairvoyance")
+            # quick probe to avoid long hangs on non-GraphQL endpoints
+            try:
+                async with httpx.AsyncClient(timeout=8.0, follow_redirects=False, verify=False) as client:
+                    probe = await client.post(url, json={"query": "{__typename}"}, headers={"Accept":"application/json"})
+                    body = (probe.text or "").lower()
+                    if probe.status_code >= 500 or ("graphql" not in body and "__typename" not in body and "errors" not in body and "data" not in body):
+                        return ScannerResult(tool="clairvoyance", target=url, findings=[], inconclusive=True, raw_output=f"clairvoyance probe: endpoint does not appear GraphQL (status={probe.status_code})")
+            except Exception as e:
+                return ScannerResult(tool="clairvoyance", target=url, findings=[], inconclusive=True, raw_output=f"clairvoyance probe error: {type(e).__name__}")
+            # clairvoyance needs a wordlist; use small embedded fallback if system wordlists absent.
+            wordlists = ["/usr/share/seclists/Discovery/Web-Content/common.txt", "/usr/share/wordlists/dirb/common.txt"]
+            wl = next((w for w in wordlists if os.path.exists(w)), None)
+            tmp_wl = None
+            if not wl:
+                fd, tmp_wl = tempfile.mkstemp(prefix="clairvoyance_wl_", suffix=".txt")
+                os.write(fd, b"id\nname\nemail\nuser\nusers\nadmin\nquery\nmutation\nnode\n")
+                os.close(fd)
+                wl = tmp_wl
+            cmd = [exe or "python3", url, "-o", out_path]
+            if not exe:
+                cmd = ["python3", "-m", "clairvoyance", url, "-o", out_path]
+            if wl:
+                cmd += ["-w", wl]
+            cmd += ["-p", "slow"]
+            safe_headers = _safe_headers(headers)
+            if safe_headers and url.lower().startswith("https://"):
+                try:
+                    if tmp_wl and os.path.exists(tmp_wl): os.remove(tmp_wl)
+                except Exception: pass
+                return ScannerResult(tool="clairvoyance", target=url, findings=[], inconclusive=True, raw_output="clairvoyance header injection via argv disabled for secret safety; https header injection requires tool-native secure header support")
+            async def _run(_proxy, env):
+                try:
+                    res = await asyncio.wait_for(self._scan("clairvoyance", url, cmd, 60, parse_graphql_tool, env=env), timeout=75)
+                except asyncio.TimeoutError:
+                    res = ScannerResult(tool="clairvoyance", target=url, findings=[], inconclusive=True, raw_output="clairvoyance timed out")
+                raw = (res.raw_output or "").lower()
+                if "usage: clairvoyance" in raw and not res.findings:
+                    res.inconclusive = True
+                if "timed out" in raw and not res.findings:
+                    res.inconclusive = True
+                try:
+                    if os.path.exists(out_path):
+                        with open(out_path, "r", encoding="utf-8", errors="replace") as f:
+                            txt = f.read(200000)
+                        if txt.strip():
+                            from .common.redaction import redact_text
+                            res.raw_output = (res.raw_output or "") + "\n[clairvoyance_schema_redacted]\n" + redact_text(txt[:20000])
+                        os.remove(out_path)
+                except Exception:
+                    pass
+                try:
+                    if tmp_wl and os.path.exists(tmp_wl):
+                        os.remove(tmp_wl)
+                except Exception:
+                    pass
+                return res
+            try:
+                return await _with_header_proxy(safe_headers, None, _run)
+            finally:
+                try:
+                    if tmp_wl and os.path.exists(tmp_wl):
+                        os.remove(tmp_wl)
+                except Exception:
+                    pass
+
+        @self.mcp.tool()
+        async def run_nosqlmap(url: str, headers: Optional[List[str]] = None, caller: Optional[str] = None) -> ScannerResult:
+            """Run bounded NoSQLi checks (gated, redacted). Falls back to HTTP harness when NoSQLMap CLI is unusable."""
+            self.verify_caller("run_nosqlmap", caller)
+            self.validate_url(url)
+            import shutil, os, asyncio
+            safe_headers = _safe_headers(headers)
+            if safe_headers and url.lower().startswith("https://"):
+                return ScannerResult(tool="nosqlmap", target=url, findings=[], inconclusive=True, raw_output="nosqlmap header injection via argv disabled for secret safety; https header injection requires tool-native secure header support")
+            exe = shutil.which("nosqlmap") or shutil.which("NoSQLMap")
+            script = "/opt/NoSQLMap/nosqlmap.py"
+            use_cli = False
+            if exe:
+                cmd = [exe, "--url", url]
+                use_cli = True
+            elif os.path.exists(script):
+                # NoSQLMap upstream is py2/interactive; probe usability.
+                probe = await self.run_tool(["python3", script, "--help"], timeout=15)
+                combined = (probe.get("stdout") or "") + "\n" + (probe.get("stderr") or "") + "\n" + (probe.get("error") or "")
+                if probe.get("success") and "usage" in combined.lower() and "syntaxerror" not in combined.lower():
+                    cmd = ["python3", script, "--url", url]
+                    use_cli = True
+                else:
+                    cmd = None
+            else:
+                cmd = None
+            if use_cli and cmd:
+                async def _run(_proxy, env):
+                    return await self._scan("nosqlmap", url, cmd, 300, parse_nosqlmap, env=env)
+                return await _with_header_proxy(safe_headers, None, _run)
+
+            # Bounded HTTP NoSQLi harness fallback (non-destructive, no shelling to broken CLI).
+            payloads = ['{"$ne":1}', '{"$gt":""}', '{"$regex":".*"}', "' || '1'=='1"]
+            findings = []
+            raw_lines = []
+            async def _probe(_proxy, env):
+                try:
+                    async with httpx.AsyncClient(timeout=10.0, follow_redirects=False, verify=False) as client:
+                        base_headers = {}
+                        for h in safe_headers or []:
+                            if ":" in h:
+                                k, v = h.split(":", 1)
+                                base_headers[k.strip()] = v.strip()
+                        base_headers.update({k: v for k, v in (env or {}).items() if k.lower().startswith("x-")})
+                        for p in payloads:
+                            sep = "&" if "?" in url else "?"
+                            test_url = f"{url}{sep}q={p}"
+                            try:
+                                r = await client.get(test_url, headers=base_headers)
+                                body = (r.text or "")[:2000].lower()
+                                line = f"payload={p} status={r.status_code} len={len(r.text or '')}"
+                                raw_lines.append(line)
+                                if r.status_code >= 500 or any(x in body for x in ["mongo", "bson", "syntaxerror", "pymongo", "nosql", "operator"]):
+                                    findings.append(f"nosqli-signal payload={p} status={r.status_code}")
+                            except Exception as e:
+                                raw_lines.append(f"payload={p} error={type(e).__name__}")
+                except Exception as e:
+                    return ScannerResult(tool="nosqlmap", target=url, findings=[], inconclusive=True, raw_output=f"nosqli harness error: {type(e).__name__}")
+                inconclusive = (len(findings) == 0 and (len(raw_lines) == 0 or all("error=" in ln.lower() for ln in raw_lines)))
+                return ScannerResult(tool="nosqlmap", target=url, findings=findings[:20], inconclusive=inconclusive, raw_output=_redact_raw_output("\n".join(raw_lines)[:8000]))
+            return await _with_header_proxy(safe_headers, None, _probe)
+
+        @self.mcp.tool()
+        async def run_testssl(url: str, headers: Optional[List[str]] = None, caller: Optional[str] = None) -> ScannerResult:
+            """Run testssl.sh TLS checks (gated, redacted)."""
+            self.verify_caller("run_testssl", caller)
+            self.validate_url(url)
+            import shutil
+            exe = shutil.which("testssl.sh") or shutil.which("testssl")
+            if not exe:
+                return ScannerResult(tool="testssl", target=url, findings=[], inconclusive=True, raw_output="testssl binary not found")
+            cmd = [exe, "--warnings", "off", "--color", "0", "--fast", "--connect-timeout", "5", "--openssl-timeout", "5", url]
+            safe_headers = _safe_headers(headers)
+            if safe_headers and url.lower().startswith("https://"):
+                return ScannerResult(tool="testssl", target=url, findings=[], inconclusive=True, raw_output="testssl header injection not supported for TLS wrapper; run without secret headers")
+            async def _run(_proxy, env):
+                res = await self._scan("testssl", url, cmd, 300, parse_testssl, env=env)
+                raw = (res.raw_output or "").lower()
+                if not res.findings and any(x in raw for x in ["can't connect", "unable to open a socket", "tcp connect problem", "fatal error:"]):
+                    res.inconclusive = True
+                return res
+            return await _with_header_proxy(safe_headers, None, _run)
+
+        @self.mcp.tool()
+        async def run_sslyze(url: str, headers: Optional[List[str]] = None, caller: Optional[str] = None) -> ScannerResult:
+            """Run sslyze TLS checks (gated, redacted)."""
+            self.verify_caller("run_sslyze", caller)
+            self.validate_url(url)
+            import shutil
+            exe = shutil.which("sslyze")
+            if not exe:
+                return ScannerResult(tool="sslyze", target=url, findings=[], inconclusive=True, raw_output="sslyze binary not found")
+            cmd = [exe, "--json_out=-", url]
+            safe_headers = _safe_headers(headers)
+            if safe_headers and url.lower().startswith("https://"):
+                return ScannerResult(tool="sslyze", target=url, findings=[], inconclusive=True, raw_output="sslyze header injection not supported for TLS wrapper; run without secret headers")
+            async def _run(_proxy, env):
+                return await self._scan("sslyze", url, cmd, 300, parse_sslyze, env=env)
+            return await _with_header_proxy(safe_headers, None, _run)
 
 
 if __name__ == "__main__":
     server = WebToolsServer()
     server.mcp.run()
+# --- P1 parsers ---
+
+def parse_schemathesis(combined: str) -> List[str]:
+    findings = []
+    for line in combined.splitlines():
+        low = line.lower()
+        if any(x in low for x in ("failure", "error", "traceback", "schema error", "not found", "5xx")) and len(line.strip()) < 400:
+            findings.append(line.strip())
+    seen = set()
+    return [f for f in findings if not (f in seen or seen.add(f))][:50]
+
+
+def parse_graphql_tool(combined: str) -> List[str]:
+    findings = []
+    for line in combined.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        low = s.lower()
+        if any(x in low for x in ("[+]", "vulnerab", "injection", "introspection", "exposed", "enabled", "batching", "dos", "csrf")):
+            findings.append(s[:500])
+    seen = set()
+    return [f for f in findings if not (f in seen or seen.add(f))][:100]
+
+
+def parse_nosqlmap(combined: str) -> List[str]:
+    findings = []
+    for line in combined.splitlines():
+        s = line.strip()
+        low = s.lower()
+        if any(x in low for x in ("vulnerab", "inject", "mongo", "error", "successful")) and "not vulnerable" not in low:
+            findings.append(s[:500])
+    seen = set()
+    return [f for f in findings if not (f in seen or seen.add(f))][:100]
+
+
+def parse_testssl(combined: str) -> List[str]:
+    findings = []
+    for line in combined.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        low = s.lower()
+        if any(x in low for x in ("vulnerab", "critical", "high", "medium", "weak", "expired", "not ok", "vuln", "cve-")):
+            findings.append(s[:500])
+    seen = set()
+    return [f for f in findings if not (f in seen or seen.add(f))][:200]
+
+
+def parse_sslyze(combined: str) -> List[str]:
+    findings = []
+    for line in combined.splitlines():
+        s = line.strip()
+        low = s.lower()
+        if any(x in low for x in ("vulnerab", "not supported", "weak", "insecure", "error", "rejected", "is vulnerable")) and "ok" not in low:
+            findings.append(s[:500])
+    seen = set()
+    return [f for f in findings if not (f in seen or seen.add(f))][:200]

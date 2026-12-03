@@ -6,10 +6,14 @@ from typing import List, Optional
 from urllib.parse import urlparse
 
 from mcp.server.fastmcp import FastMCP
+from .redaction import redact_text
+
+import logging
 
 class BaseSecurityServer:
     def __init__(self, name: str):
         self.mcp = FastMCP(name)
+        self.logger = logging.getLogger(name)
         self.dangerous_tools = {"run_msf_module", "run_hydra"}
         self.authorized_callers = set(os.getenv("AUTHORIZED_DANGEROUS_CALLERS", "active_exploit_runner").split(","))
         self.full_tool_access = os.getenv(
@@ -116,45 +120,72 @@ class BaseSecurityServer:
         and simply being dropped on the floor.
         """
         result = {
-            "stdout": stdout,
-            "stderr": stderr,
+            "stdout": redact_text(stdout),
+            "stderr": redact_text(stderr),
             "exit_code": exit_code,
             "success": success,
         }
         if error is not None:
-            result["error"] = error
+            result["error"] = redact_text(error)
         return result
 
-    async def run_tool(self, cmd: List[str], timeout: int = 300) -> dict:
+    async def run_tool(self, cmd: List[str], timeout: int = 300, env: Optional[Dict[str, str]] = None) -> dict:
+        import os as _os
+        import signal as _signal
+        run_env = _os.environ.copy() if env else None
+        if env and run_env is not None:
+            run_env.update({k: str(v) for k, v in env.items()})
+        process = None
         try:
             process = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
+                stderr=asyncio.subprocess.PIPE,
+                env=run_env,
+                start_new_session=True,
             )
             try:
                 stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
                 return self._result(
-                    stdout=stdout.decode(errors="replace"),
-                    stderr=stderr.decode(errors="replace"),
+                    stdout=redact_text(stdout.decode(errors="replace")),
+                    stderr=redact_text(stderr.decode(errors="replace")),
                     exit_code=process.returncode,
                     success=process.returncode == 0,
                 )
-            except asyncio.TimeoutError:
-                process.kill()
-                # Reap the child. Without this it stays a zombie until the
-                # event loop's own cleanup gets to it, so repeated timeouts
-                # accumulate processes that are killed but never reaped.
+            except (asyncio.TimeoutError, asyncio.CancelledError) as e:
+                try:
+                    _os.killpg(process.pid, _signal.SIGKILL)
+                except Exception:
+                    try:
+                        process.kill()
+                    except Exception:
+                        pass
                 try:
                     await process.wait()
                 except Exception:
                     pass
+                if isinstance(e, asyncio.CancelledError):
+                    raise
                 return self._result(
                     exit_code=-1,
                     success=False,
                     error=f"Tool timed out after {timeout}s",
                 )
+        except asyncio.CancelledError:
+            if process is not None:
+                try:
+                    _os.killpg(process.pid, _signal.SIGKILL)
+                except Exception:
+                    try:
+                        process.kill()
+                    except Exception:
+                        pass
+                try:
+                    await process.wait()
+                except Exception:
+                    pass
+            raise
         except Exception as e:
             # A missing binary is the common case here, and its message is the
             # only clue the operator gets, so it is preserved verbatim.
-            return self._result(exit_code=-1, success=False, error=str(e))
+            return self._result(exit_code=-1, success=False, error=redact_text(str(e)))

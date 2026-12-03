@@ -1,3 +1,8 @@
+from app.redaction import redact_text
+try:
+    from app.redaction import redact_detail
+except Exception:
+    from app.redaction import redact_text as redact_detail
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from typing import List, Optional
 from ..auth import require_admin_token
@@ -44,7 +49,7 @@ async def get_status(session_id: str):
             logs=logs
         )
     except Exception as e:
-        print(f"Fallback to graph_db failed for session {session_id}: {e}")
+        print(f"Fallback to graph_db failed for session {session_id}: {redact_text(e)}")
         raise HTTPException(status_code=404, detail="Session not found")
 
 @router.get("/sessions", response_model=List[dict])
@@ -57,7 +62,7 @@ async def list_sessions(investigation_id: Optional[str] = None, program_id: Opti
     try:
         return await graph_client.list_recon_sessions(inv_id)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch sessions: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to fetch sessions: {redact_detail(e)}")
 
 @router.get("/{session_id}/results", response_model=ReconSessionResults)
 async def get_results(session_id: str):

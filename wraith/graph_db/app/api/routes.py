@@ -53,7 +53,7 @@ async def create_investigation(request: InvestigationCreate, repo: Neo4jReposito
     recon_url = os.getenv("RECON_ORCHESTRATOR_URL", "http://recon_orchestrator:8002/api/v1/recon")
     headers = {"Authorization": f"Bearer {graph_settings.ADMIN_API_TOKEN}"}
     try:
-        async with httpx.AsyncClient(timeout=5) as client:
+        async with httpx.AsyncClient(timeout=10) as client:
             payload = {
                 "investigation_id": investigation.id,
                 "domains": [investigation.target]
@@ -62,7 +62,12 @@ async def create_investigation(request: InvestigationCreate, repo: Neo4jReposito
             if resp.status_code not in [200, 202]:
                 print(f"Warning: automatic recon response status {resp.status_code}: {resp.text}")
     except Exception as e:
-        print(f"Warning: Failed to trigger automatic recon: {e}")
+        from app.redaction import redact_detail as _redact_detail
+        try:
+            detail = _redact_detail(e)
+        except Exception:
+            detail = str(e)
+        print(f"Warning: Failed to trigger automatic recon: {detail}")
 
     return investigation
 
@@ -102,9 +107,14 @@ async def delete_investigation(investigation_id: str, confirm: bool = Query(Fals
         async with httpx.AsyncClient(timeout=5) as client:
             resp = await client.delete(f"{runner_url}/investigations/{investigation_id}/purge", headers=headers)
             if resp.status_code != 200:
-                warning = f"Failed to purge investigation data from active_exploit_runner: {resp.text}"
+                warning = f"Failed to purge investigation data from active_exploit_runner: {resp.status_code}"
     except Exception as e:
-        warning = f"Error calling active_exploit_runner purge: {e}"
+        try:
+            from app.redaction import redact_detail as _redact_detail
+            detail = _redact_detail(e)
+        except Exception:
+            detail = str(e)
+        warning = f"Error calling active_exploit_runner purge: {detail}"
 
     res = {"status": "deleted"}
     if warning:
@@ -170,9 +180,14 @@ async def delete_program(program_id: str, confirm: bool = Query(False), repo: Ne
         async with httpx.AsyncClient(timeout=5) as client:
             resp = await client.delete(f"{runner_url}/programs/{program_id}/purge", headers=headers)
             if resp.status_code != 200:
-                warning = f"Failed to purge program data from active_exploit_runner: {resp.text}"
+                warning = f"Failed to purge program data from active_exploit_runner: {resp.status_code}"
     except Exception as e:
-        warning = f"Error calling active_exploit_runner purge: {e}"
+        try:
+            from app.redaction import redact_detail as _redact_detail
+            detail = _redact_detail(e)
+        except Exception:
+            detail = str(e)
+        warning = f"Error calling active_exploit_runner purge: {detail}"
 
     res = {"status": "deleted"}
     if warning:
@@ -334,28 +349,28 @@ async def upsert_port(host_id: str, port: PortCreate, repo: Neo4jRepository = De
     try:
         return await repo.upsert_port(port, host_id)
     except ParentNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=404, detail=_safe_detail(e))
 
 @router.post("/ports/{port_id}/service", dependencies=[Depends(require_admin_token)], response_model=Service)
 async def upsert_service(port_id: str, service: ServiceCreate, repo: Neo4jRepository = Depends(get_repo)):
     try:
         return await repo.upsert_service(service, port_id)
     except ParentNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=404, detail=_safe_detail(e))
 
 @router.post("/hosts/{host_id}/endpoints", dependencies=[Depends(require_admin_token)], response_model=Endpoint)
 async def upsert_endpoint(host_id: str, endpoint: EndpointCreate, repo: Neo4jRepository = Depends(get_repo)):
     try:
         return await repo.upsert_endpoint(endpoint, host_id)
     except ParentNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=404, detail=_safe_detail(e))
 
 @router.post("/endpoints/{endpoint_id}/parameters", dependencies=[Depends(require_admin_token)], response_model=Parameter)
 async def upsert_parameter(endpoint_id: str, param: ParameterCreate, repo: Neo4jRepository = Depends(get_repo)):
     try:
         return await repo.upsert_parameter(param, endpoint_id)
     except ParentNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=404, detail=_safe_detail(e))
 
 @router.post("/findings", response_model=Finding, dependencies=[Depends(require_admin_token)])
 async def create_finding(finding: FindingCreate, repo: Neo4jRepository = Depends(get_repo)):
@@ -373,7 +388,7 @@ async def create_finding(finding: FindingCreate, repo: Neo4jRepository = Depends
     try:
         return await repo.create_finding(finding)
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=_safe_detail(e))
 
 @router.post("/findings/{finding_id}/validations", response_model=ValidationAttempt,
              dependencies=[Depends(require_admin_token)])
@@ -396,9 +411,9 @@ async def update_finding(finding_id: str, payload: FindingUpdate,
     try:
         return await repo.update_finding(finding_id, payload)
     except ParentNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=404, detail=_safe_detail(e))
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=_safe_detail(e))
 
 
 @router.get("/hosts/{host_id}/attack-paths")

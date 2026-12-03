@@ -49,9 +49,10 @@ def is_confirmed(finding: Dict[str, Any]) -> bool:
     are rejected before the evidence check, and are rejected here too so the
     helper is safe to use on its own.
     """
-    if normalize_status(finding.get("status")) in CONFIRMED_STATUSES:
+    status = normalize_status(finding.get("status"))
+    if status in CONFIRMED_STATUSES:
         return True
-    if normalize_status(finding.get("status")) in {"FALSE_POSITIVE", "DUPLICATE", "OBSERVATION"}:
+    if status in {"FALSE_POSITIVE", "DUPLICATE", "OBSERVATION"}:
         # A negative observation carries an executed exchange (the probe that met
         # no limiter, the response missing a header) but is not a confirmed
         # vulnerability, so it must not fall through to the evidence check below.
@@ -61,6 +62,8 @@ def is_confirmed(finding: Dict[str, Any]) -> bool:
         # verdict is still inconclusive. Carrying a request/response pair is not
         # enough: a CDN challenge page, a timeout or a blocked probe all leave
         # evidence behind without proving anything about the application.
+        return False
+    if status:
         return False
     return bool(finding.get("poc_request")) and bool(finding.get("poc_response"))
 
@@ -589,6 +592,7 @@ class ReportGenerator:
             affected_asset = "Unknown Asset"
 
         affected_endpoints = _endpoints_from_evidence(finding, affected_asset)
+        affected_url = affected_endpoints[0] if affected_endpoints else (affected_asset if affected_asset != "Unknown Asset" else None)
         screenshots = _load_screenshots(program_id, finding)
 
         # 5. Description
@@ -655,7 +659,7 @@ class ReportGenerator:
         audit_entries = await audit_client.get_audit_entries(program_id, target=target_details.get("host") if target_details else None)
         relevant_audit = [
             e for e in audit_entries
-            if vuln_type.lower() in e["action"].lower() or (tool_name.lower() in e["action"].lower() and e["action"].lower() != "run_nmap_scan")
+            if vuln_type.lower() in str(e.get("action", "")).lower() or (tool_name.lower() in str(e.get("action", "")).lower() and str(e.get("action", "")).lower() != "run_nmap_scan")
         ]
 
         if is_validated:
@@ -821,6 +825,7 @@ class ReportGenerator:
             cvss_provisional=cvss_provisional,
             ai_confidence=ai_confidence_display,
             affected_asset=affected_asset,
+            affected_url=affected_url,
             affected_endpoints=affected_endpoints,
             screenshots=screenshots,
             description=description,

@@ -13,6 +13,7 @@ class ReportFinding(BaseModel):
     cvss_provisional: bool = False
     ai_confidence: str
     affected_asset: str
+    affected_url: Optional[str] = None
     affected_endpoints: List[str] = Field(default_factory=list)
     screenshots: List[dict] = Field(default_factory=list)
     description: str

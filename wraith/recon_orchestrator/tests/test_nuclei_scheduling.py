@@ -37,7 +37,7 @@ class _StubTool:
     # wrong reason.
     accepts_extra_urls = True
 
-    async def run(self, domain, extra_urls=None):
+    async def run(self, domain, extra_urls=None, auth=None):
         # The extra URLs are what a template is actually pointed at, so a test
         # that wants to know what got scanned has to see them recorded.
         self.targets.append((domain, tuple(extra_urls or ())))
@@ -482,7 +482,7 @@ async def test_a_widening_during_a_running_pass_schedules_exactly_one_catchup():
         def __init__(self):
             self.targets = []
 
-        async def run(self, domain, extra_urls=None):
+        async def run(self, domain, extra_urls=None, auth=None):
             self.targets.append((domain, tuple(extra_urls or ())))
             started.set()
             await release.wait()

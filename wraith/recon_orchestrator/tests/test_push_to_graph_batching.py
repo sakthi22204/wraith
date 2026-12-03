@@ -7,7 +7,7 @@ were redundant Cypher round-trips that dominated the run's wall-clock.
 import pytest
 
 from app import orchestrator as orch
-from app.schemas import ToolResults, HostResult, EndpointResult
+from app.schemas import ToolResults, HostResult, EndpointResult, ParameterResult
 
 
 class _FakeGraph:
@@ -15,6 +15,7 @@ class _FakeGraph:
         self.host_calls = []
         self.endpoint_calls = []
         self.port_calls = []
+        self.parameter_calls = []
         self._next = 0
 
     async def upsert_host(self, investigation_id, host: HostResult):
@@ -24,6 +25,11 @@ class _FakeGraph:
 
     async def upsert_endpoint(self, host_id, endpoint):
         self.endpoint_calls.append((host_id, endpoint.url))
+        return {"id": f"ep-{endpoint.url}"}
+
+    async def upsert_parameter(self, endpoint_id, parameter):
+        self.parameter_calls.append((endpoint_id, parameter.name, parameter.location))
+        return {"id": f"p-{endpoint_id}-{parameter.name}"}
 
     async def upsert_port(self, host_id, port):
         self.port_calls.append((host_id, port))
@@ -143,6 +149,35 @@ async def test_nuclei_findings_are_attached_to_their_endpoint(monkeypatch):
     assert data["status"] == "UNCONFIRMED"
     assert data["severity"] == "high"
     assert data["evidence_sources"] == ["mcp_tool_result"]
+
+
+@pytest.mark.asyncio
+async def test_endpoint_parameters_are_pushed_to_the_graph(fake_graph):
+    url = "http://dvwa.local/vulnerabilities/sqli/"
+    endpoint = _endpoint("dvwa.local", url)
+    endpoint.parameters.append(ParameterResult(
+        name="id", location="query", param_type="text", example_value="1"))
+    results = ToolResults(endpoints=[endpoint])
+
+    await orch.ReconOrchestrator.__new__(orch.ReconOrchestrator)._push_to_graph(
+        "inv-param", results)
+
+    assert fake_graph.parameter_calls == [(f"ep-{url}", "id", "query")]
+
+
+def test_merge_results_union_parameters_for_the_same_endpoint():
+    orchestrator = orch.ReconOrchestrator.__new__(orch.ReconOrchestrator)
+    orchestrator.results = {}
+    url = "http://dvwa.local/vulnerabilities/sqli/"
+    first = _endpoint("dvwa.local", url)
+    second = _endpoint("dvwa.local", url)
+    second.parameters.append(ParameterResult(name="id", location="query", example_value="1"))
+
+    orchestrator._merge_results("s1", ToolResults(endpoints=[first]))
+    orchestrator._merge_results("s1", ToolResults(endpoints=[second]))
+
+    assert len(orchestrator.results["s1"].endpoints) == 1
+    assert [p.name for p in orchestrator.results["s1"].endpoints[0].parameters] == ["id"]
 
 
 @pytest.mark.asyncio

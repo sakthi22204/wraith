@@ -97,6 +97,23 @@ class TestMateriality:
         assert r["material"] is False
         assert r["headers"]["changed"] == {}
 
+    def test_query_result_amplification_is_material(self):
+        filler = '<div class="shell">' + ("x" * 500) + "</div>"
+        baseline = filler + "<table><tr><td>First name</td></tr><tr><td>admin</td></tr></table>"
+        variant = filler + (
+            "<table><tr><td>First name</td></tr>"
+            "<tr><td>admin</td></tr><tr><td>gordonb</td></tr>"
+            "<tr><td>pablo</td></tr><tr><td>smithy</td></tr>"
+            "<tr><td>gordon</td></tr><tr><td>hacker</td></tr></table>"
+        )
+        r = classify_differential(
+            cap(200, baseline, request_url="http://x/?id=1"),
+            cap(200, variant, request_url="http://x/?id=%27+OR+%271%27%3D%271"),
+        )
+
+        assert r["material"] is True
+        assert any("new response data tokens" in s for s in r["signals"])
+
     def test_content_type_case_and_spacing_are_not_material(self):
         r = classify_differential(
             cap(200, "same", {"content-type": "text/html; charset=UTF-8"}),
