@@ -13,9 +13,13 @@ without spawning anything. The `_scan` path is tested through the tool closures
 with a stubbed subprocess layer, mirroring test_tool_inconclusive_verdicts.py.
 """
 
+import shutil
+from pathlib import Path
+
 import pytest
 
 from mcp_servers.common.base_server import BaseSecurityServer
+from mcp_servers.common.parsers import ScannerResult
 from mcp_servers.web_tools_server import (
     WebToolsServer,
     dalfox_is_inconclusive,
@@ -28,8 +32,13 @@ from mcp_servers.web_tools_server import (
     parse_domdig,
     parse_domscan,
     parse_ghauri,
+    parse_graphql_tool,
     parse_jwt_tool,
     parse_nikto,
+    parse_nosqlmap,
+    parse_schemathesis,
+    parse_sslyze,
+    parse_testssl,
     parse_xsstrike,
 )
 
@@ -492,3 +501,126 @@ async def test_domdig_non_json_output_is_inconclusive(monkeypatch):
     res = await _tool(srv, "run_domdig")(url="https://h/#q")
     assert res.findings == []
     assert res.inconclusive is True
+
+
+class TestP1Parsers:
+    def test_schemathesis_failure_is_a_finding(self):
+        assert parse_schemathesis("1. FAILURE /users GET 500\n") == [
+            "1. FAILURE /users GET 500"
+        ]
+
+    def test_graphql_tool_reports_its_signals(self):
+        assert parse_graphql_tool("[+] Introspection enabled\n") == [
+            "[+] Introspection enabled"
+        ]
+
+    def test_nosqlmap_reports_injection_signals(self):
+        assert parse_nosqlmap("MongoDB injection successful\n") != []
+
+    def test_testssl_reports_cves(self):
+        assert any("CVE-" in item for item in parse_testssl("CVE-2014-0160 HEARTBLEED\n"))
+
+    def test_sslyze_reports_vulnerabilities(self):
+        assert parse_sslyze("TLS 1.0 is vulnerable\n") != []
+
+
+def test_p1_scanner_assets_are_installed():
+    for binary in ("schemathesis", "inql", "clairvoyance", "sslyze"):
+        assert shutil.which(binary), f"{binary} is missing from the sandbox image"
+    assert shutil.which("testssl.sh") or shutil.which("testssl")
+    assert Path("/opt/graphql-cop/graphql-cop.py").is_file()
+    assert Path("/opt/NoSQLMap/nosqlmap.py").is_file()
+
+
+@pytest.mark.asyncio
+async def test_p1_wrappers_pass_bounded_commands(monkeypatch):
+    srv = _server(monkeypatch)
+    calls = []
+
+    async def _scan(tool, target, cmd, *args, **kwargs):
+        calls.append((tool, list(cmd)))
+        return ScannerResult(tool=tool, target=target, findings=[f"{tool}-finding"], raw_output="ok")
+
+    class _Response:
+        status_code = 200
+        text = '{"data":{"__typename":"Query"}}'
+
+    class _Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, *args, **kwargs):
+            return _Response()
+
+    monkeypatch.setattr(srv, "_scan", _scan)
+    monkeypatch.setattr("shutil.which", lambda name, *a, **k: f"/usr/bin/{name}")
+    monkeypatch.setattr("httpx.AsyncClient", _Client)
+
+    res = await _tool(srv, "run_schemathesis")(
+        url="http://h/api", schema_url="http://h/openapi.json", max_examples=999,
+    )
+    assert res.findings == ["schemathesis-finding"]
+    cmd = calls[-1][1]
+    assert cmd[:3] == ["schemathesis", "run", "http://h/openapi.json"]
+    assert cmd[cmd.index("--max-examples") + 1] == "25"
+
+    await _tool(srv, "run_graphql_cop")(url="http://h/graphql")
+    assert calls[-1][1][:3] == ["/usr/bin/graphql-cop", "-t", "http://h/graphql"]
+
+    await _tool(srv, "run_inql")(url="http://h/graphql")
+    assert calls[-1][1][:3] == ["/usr/bin/inql", "-t", "http://h/graphql"]
+    assert "-o" in calls[-1][1]
+
+    await _tool(srv, "run_clairvoyance")(url="http://h/graphql")
+    assert calls[-1][1][0] == "/usr/bin/clairvoyance"
+    assert calls[-1][1][-2:] == ["-p", "slow"]
+
+    await _tool(srv, "run_nosqlmap")(url="http://h/")
+    assert calls[-1][1][:3] == ["/usr/bin/nosqlmap", "--url", "http://h/"]
+
+    await _tool(srv, "run_testssl")(url="https://h/")
+    assert calls[-1][1][0] == "/usr/bin/testssl.sh"
+    assert calls[-1][1][-1] == "https://h/"
+
+    await _tool(srv, "run_sslyze")(url="https://h/")
+    assert calls[-1][1][:2] == ["/usr/bin/sslyze", "--json_out=-"]
+
+
+@pytest.mark.asyncio
+async def test_nosqlmap_falls_back_to_bounded_http_harness(monkeypatch):
+    srv = _server(monkeypatch)
+    monkeypatch.setattr("shutil.which", lambda *a, **k: None)
+    monkeypatch.setattr("os.path.exists", lambda *a, **k: False)
+    urls = []
+
+    class _Response:
+        status_code = 500
+        text = "MongoDB error: operator rejected"
+
+    class _Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, headers=None):
+            urls.append(url)
+            return _Response()
+
+    monkeypatch.setattr("httpx.AsyncClient", _Client)
+
+    res = await _tool(srv, "run_nosqlmap")(url="http://h/")
+
+    assert res.inconclusive is False
+    assert res.findings
+    assert len(urls) == 4

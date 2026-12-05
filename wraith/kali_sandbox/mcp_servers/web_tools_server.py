@@ -1047,9 +1047,6 @@ class WebToolsServer(BaseSecurityServer):
             return await _with_header_proxy(safe_headers, None, _run)
 
 
-if __name__ == "__main__":
-    server = WebToolsServer()
-    server.mcp.run()
 # --- P1 parsers ---
 
 def parse_schemathesis(combined: str) -> List[str]:
@@ -1108,3 +1105,8 @@ def parse_sslyze(combined: str) -> List[str]:
             findings.append(s[:500])
     seen = set()
     return [f for f in findings if not (f in seen or seen.add(f))][:200]
+
+
+if __name__ == "__main__":
+    server = WebToolsServer()
+    server.mcp.run()

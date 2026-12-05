@@ -3,6 +3,7 @@ from ..generator import generator
 from ..auth import require_admin_token
 from ..pdf_export import pdf_exporter
 from ..clients.graph_db_client import graph_db_client
+from ..clients.audit_client import audit_client
 from jinja2 import Environment, FileSystemLoader
 from datetime import datetime
 import os
@@ -48,6 +49,8 @@ def parse_date(ts):
 # Primary Investigation Report routes
 @router.get("/reports/{investigation_id}/findings/{finding_id}", dependencies=[Depends(require_admin_token)])
 async def get_finding_report(investigation_id: str, finding_id: str, format: str = Query("markdown", pattern="^(markdown|md|pdf|html|json)$")):
+    graph_db_client.clear_cache()
+    audit_client.clear_cache()
     if format == "md":
         format = "markdown"
     finding = await graph_db_client.get_finding(investigation_id, finding_id)
@@ -89,6 +92,8 @@ async def get_investigation_report(
     format: str = Query("markdown", pattern="^(markdown|md|pdf|html|json)$"),
     profile: str = Query("final", pattern="^(auto|bugcrowd|hackerone|redteam|final)$"),
 ):
+    graph_db_client.clear_cache()
+    audit_client.clear_cache()
     if format == "md":
         format = "markdown"
     report = await generator.generate_program_report(investigation_id, profile=profile)
@@ -132,6 +137,8 @@ async def get_program_report_alias(
     format: str = Query("markdown", pattern="^(markdown|md|pdf|html|json)$"),
     profile: str = Query("final", pattern="^(auto|bugcrowd|hackerone|redteam|final)$"),
 ):
+    graph_db_client.clear_cache()
+    audit_client.clear_cache()
     if format == "md":
         format = "markdown"
     return await get_investigation_report(program_id, format, profile)
