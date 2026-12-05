@@ -121,7 +121,8 @@ services:
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
       - GROQ_API_KEY=${GROQ_API_KEY}
       - GOOGLE_API_KEY=${GOOGLE_API_KEY}
-      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://ollama:11434}
+      - NVIDIA_BASE_URL=${NVIDIA_BASE_URL:-https://integrate.api.nvidia.com/v1}
+      - NVIDIA_API_KEY=${NVIDIA_API_KEY}
       - WRAITH_USER_AGENT=${WRAITH_USER_AGENT:-}
       - MCP_SERVER_URLS=["http://kali_sandbox:8000/sse"]
       - ADMIN_API_TOKEN=${ADMIN_API_TOKEN:?ADMIN_API_TOKEN must be set; generate one, do not reuse a published default}
@@ -477,34 +478,6 @@ services:
       retries: 10
       start_period: 30s
 
-  # OPTIONAL LOCAL LLM
-  ollama:
-    build:
-      context: ./ollama
-    profiles:
-      - local-llm
-    cpuset: ${OLLAMA_CPUSET:-0-4}
-    environment:
-      - OLLAMA_KEEP_ALIVE=30m
-      - OLLAMA_LOAD_TIMEOUT=30m
-      - OLLAMA_CONTEXT_LENGTH=8192
-      # ollama runs as user `ollama` with HOME=/home/ollama, so its model store
-      # is $HOME/.ollama. Mounting the volume at /root/.ollama left the store on
-      # the container's writable layer: every recreate silently dropped the
-      # pulled model and agent sessions then failed with "model not installed".
-      - OLLAMA_MODELS=/home/ollama/.ollama/models
-    networks:
-      - wraith_internal
-    volumes:
-      - ollama_data:/home/ollama/.ollama
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD-SHELL", "ollama list >/dev/null 2>&1 || exit 1"]
-      interval: 30s
-      timeout: 10s
-      retries: 10
-      start_period: 60s
-
   # PHASE 9 — REPORTING SERVICE
   reporting:
     build:
@@ -767,7 +740,6 @@ networks:
 volumes:
   neo4j_data:
   postgres_audit_data:
-  ollama_data:
   mitmproxy_ca:
   mitmproxy_flows:
   native_host_canary:

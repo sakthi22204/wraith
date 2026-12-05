@@ -58,10 +58,10 @@ case "$1" in
   exploit)
     echo "=== Starting Exploit phase ==="
     echo "Containers: core + exploit_agent, active_exploit_runner,"
-    echo "            kali_sandbox, ollama"
+    echo "            kali_sandbox"
     echo "Estimated RAM: ~6GB"
     docker compose up -d $CORE exploit_agent active_exploit_runner \
-      kali_sandbox ollama
+      kali_sandbox
     wait_healthy kali_sandbox
     echo ""
     echo "Ready. Start an agent session via the frontend or API."
@@ -70,7 +70,7 @@ case "$1" in
 
   down-exploit)
     echo "=== Stopping Exploit phase containers ==="
-    docker compose stop exploit_agent active_exploit_runner kali_sandbox ollama
+    docker compose stop exploit_agent active_exploit_runner kali_sandbox
     echo "Done. Run ./ops/wraith-phase.sh report to continue."
     ;;
 

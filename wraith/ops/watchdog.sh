@@ -39,7 +39,6 @@ SERVICES=(
 STATE_ONLY=(
   "postgres"
   "redis"
-  "ollama"
 )
 
 HEALTHY=""
