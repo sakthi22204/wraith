@@ -4,7 +4,9 @@ import http.server
 import socket
 import socketserver
 import threading
+import urllib.request
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 from fastapi.testclient import TestClient
@@ -24,12 +26,15 @@ HARNESS_TOOLS = (
 def harness(monkeypatch):
     monkeypatch.setattr(harness_mod, "settings", SimpleNamespace(
         REDIS_URL="",
+        OOB_ENABLED=True,
         OOB_CALLBACK_HOST="127.0.0.1",
         OOB_CALLBACK_PORT=8091,
         OOB_DNS_PORT=0,
         OOB_MAX_WAIT_SECONDS=15.0,
+        INTERACTSH_URL="",
         INTERACTSH_SERVER_URL="",
         INTERACTSH_AUTH_TOKEN="",
+        INTERACTSH_DOMAIN="",
         SMTP_CAPTURE_HOST="127.0.0.1",
         SMTP_CAPTURE_PORT=0,
         SMTP_ALLOWED_RECIPIENT_DOMAINS=".invalid,corp.test",
@@ -327,6 +332,119 @@ class TestOOBProbe:
         assert result["interactsh"]["correlation_id"] == "cid123"
         assert any((i.get("type") == "http" or i.get("protocol") == "http") for i in result["interactions"])
         assert "GET /?token=[REDACTED]" in str(result["interactions"])
+
+    def test_disabled_oob_probe_does_not_send_or_register(
+        self, harness, monkeypatch
+    ):
+        sent = []
+
+        class _Target(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                sent.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *args):
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Target)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            monkeypatch.setattr(harness_mod.settings, "OOB_ENABLED", False)
+            result = asyncio.run(harness.oob_probe(
+                target_url=f"http://127.0.0.1:{server.server_address[1]}/fetch?u={harness_mod.oob_client.HTTP_PARAM}",
+                token="tok-disabled", perform=True,
+            ))
+            assert result["status"] == "disabled"
+            assert result["performed"] is False
+            assert result["interacted"] is False
+            assert result["interactions"] == []
+            assert sent == []
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_performs_request_with_callback_and_records_interaction(
+        self, harness, monkeypatch
+    ):
+        callbacks = []
+
+        class _Target(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                parsed = urlparse(self.path)
+                if parsed.path.startswith("/oob/"):
+                    callbacks.append(self.path)
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"recorded")
+                    return
+                target = (parse_qs(parsed.query).get("u") or [""])[0]
+                if target:
+                    try:
+                        urllib.request.urlopen(target, timeout=2).read()
+                    except Exception:
+                        pass
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *args):
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Target)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+        try:
+            monkeypatch.setattr(harness_mod.settings, "OOB_CALLBACK_HOST", "127.0.0.1")
+            monkeypatch.setattr(harness_mod.settings, "OOB_CALLBACK_PORT", port)
+            result = asyncio.run(harness.oob_probe(
+                target_url=f"http://127.0.0.1:{port}/fetch?u={harness_mod.oob_client.HTTP_PARAM}",
+                token="tok-e2e", perform=True, oob_wait_seconds=0,
+            ))
+            assert result["status"] == "ok"
+            assert result["performed"] is True
+            assert result["request"]["reached_target"] is True
+            assert callbacks, "target did not fetch the injected callback"
+            assert "tok-e2e" in callbacks[0]
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_target_that_ignores_http_callback_is_not_marked_interacted(
+        self, harness, monkeypatch
+    ):
+        class _Target(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"no fetch")
+
+            def log_message(self, *args):
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Target)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+        try:
+            monkeypatch.setattr(harness_mod.settings, "OOB_CALLBACK_PORT", port)
+            result = asyncio.run(harness.oob_probe(
+                target_url=f"http://127.0.0.1:{port}/fetch?u={harness_mod.oob_client.HTTP_PARAM}",
+                token="tok-nofetch", perform=True, oob_wait_seconds=0,
+            ))
+            assert result["request"]["reached_target"] is True
+            assert result["performed"] is True
+            assert result["interacted"] is False
+            assert result["interactions"] == []
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
 
 class TestSMTPCapture:

@@ -1,7 +1,7 @@
 import os
 import json
 from contextvars import ContextVar
-from typing import Optional, List
+from typing import Any, Optional, List
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from pydantic import BaseModel
@@ -707,11 +707,17 @@ async def oob_probe(
     target_url: str = "",
     oob_wait_seconds: float = 0.0,
     marker: str = "",
+    token: str = "",
+    method: str = "GET",
+    headers: Optional[dict] = None,
+    body: Optional[Any] = None,
+    perform: bool = False,
 ):
-    """Create a token-bound OOB callback and collect inbound interactions."""
+    """Create a token-bound OOB callback, optionally sending the request, and collect inbound interactions."""
     return unwrap_inner(await injection_harness.mcp.call_tool("oob_probe", {
         "target_url": target_url, "oob_wait_seconds": oob_wait_seconds,
-        "marker": marker,
+        "marker": marker, "token": token, "method": method,
+        "headers": headers, "body": body, "perform": perform,
     }))
 
 

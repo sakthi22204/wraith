@@ -87,3 +87,29 @@ async def test_deduplication(neo4j_session):
     result = await neo4j_session.run("MATCH (f:Finding) RETURN count(f) as count")
     record = await result.single()
     assert record["count"] == 1
+
+@pytest.mark.asyncio
+async def test_endpoint_identity_labels_persist_and_merge(neo4j_session):
+    repo = Neo4jRepository(neo4j_session)
+    await repo.initialize_db()
+
+    prog = await repo.create_program(ProgramCreate(name="Identity Test", platform="X", scope_domains=["example.com"]))
+    host = await repo.upsert_host(HostCreate(value="example.com"), prog.id)
+
+    ep1 = await repo.upsert_endpoint(EndpointCreate(url="/admin", method="GET", identity_label="user_a"), host.id)
+    ep2 = await repo.upsert_endpoint(EndpointCreate(url="/admin", method="GET", identity_label="admin"), host.id)
+    ep3 = await repo.upsert_endpoint(EndpointCreate(url="/admin", method="GET"), host.id)
+
+    assert ep1.id == ep2.id == ep3.id
+    assert ep2.identity_label in {"user_a", "admin"}
+    # unauth upsert must not erase identity labels
+    assert ep3.identity_label in {"user_a", "admin", None}
+
+    result = await neo4j_session.run(
+        "MATCH (e:Endpoint {id: $id}) RETURN e.identity_label AS identity_label, e.identity_labels AS identity_labels",
+        id=ep1.id,
+    )
+    record = await result.single()
+    labels = set(record["identity_labels"] or [])
+    assert labels >= {"user_a", "admin"}
+    assert record["identity_label"] in {"user_a", "admin"}

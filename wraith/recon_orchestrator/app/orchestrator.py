@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Dict, List, Optional
 from urllib.parse import urlparse, urlsplit
 from fastapi import HTTPException
-from .schemas import ReconRequest, ReconSessionStatus, ToolStatus, ToolResults, HostResult, EndpointResult, ParameterResult
+from .schemas import ReconRequest, ReconSessionStatus, ToolStatus, ToolResults, HostResult, EndpointResult, ParameterResult, ReconIdentity
 from .tools.subfinder import SubfinderTool
 from .tools.httpx_probe import HttpxProbeTool
 from .tools.katana import KatanaTool
@@ -162,6 +162,7 @@ class ReconOrchestrator:
         self._target_locks: Dict[str, asyncio.Lock] = {}
         self._scanned_urls: Dict[str, set] = {}
         self._auth: Dict[str, Optional[AuthConfig]] = {}
+        self._identities: Dict[str, List[ReconIdentity]] = {}
 
         # Passes that have been scheduled but have not started yet, keyed
         # `session:tool:target`. See the nuclei trigger: every tool that widens
@@ -297,34 +298,62 @@ class ReconOrchestrator:
                 queued_keys.add(tool_key)
 
         # Launch base tools and track wrapper tasks
-        auth_obj = self._auth.get(session_id)
-        recon_auth = auth_obj.dict() if hasattr(auth_obj, "dict") else auth_obj
+        identities = self._identities_for_session(session_id)
+        legacy_auth_obj = self._auth.get(session_id)
+        legacy_auth = legacy_auth_obj.dict() if hasattr(legacy_auth_obj, "dict") else legacy_auth_obj
+
         for domain in domains:
             stamp = datetime.utcnow().strftime('%H:%M:%S')
             self.sessions[session_id].logs.append(
-                f"[{stamp}] Domain {domain} auth present: {bool(recon_auth and (recon_auth.get('cookies') or recon_auth.get('headers')))}."
+                f"[{stamp}] Domain {domain} identities={ [i.label for i in identities] or (['default'] if legacy_auth and (legacy_auth.get('cookies') or legacy_auth.get('headers')) else []) }."
             )
-            await self._seed_authenticated_dvwa(session_id, investigation_id, domain, recon_auth)
+            # Backward-compat DVWA seed for legacy single-auth sessions.
+            if not identities:
+                await self._seed_authenticated_dvwa(session_id, investigation_id, domain, legacy_auth)
+            for ident in identities:
+                await self._seed_authenticated_dvwa(session_id, investigation_id, domain, ident.model_dump())
+
             domain_base_tools = [
                 tool for tool in base_tools
                 if session.tool_statuses[f"{tool.name}:{domain}"] != ToolStatus.SKIPPED
             ]
             for tool in domain_base_tools:
-                t = asyncio.create_task(self._run_tool(session_id, investigation_id, domain, tool, auth=recon_auth))
+                t = asyncio.create_task(self._run_tool(session_id, investigation_id, domain, tool, auth=None, identity_label=None))
 
                 async def wait_and_trigger(task, t_tool, d_domain):
                     try:
                         success = await task
                         if success:
-                            # Trigger appropriate downstream tools based on dynamic conditions!
                             await self._evaluate_conditional_triggers(session_id, investigation_id, d_domain, t_tool, queued_keys, running_tasks)
                         return success
                     except Exception as e:
                         print(f"Task {t_tool.name} failed: {redact_text(e)}")
                         return False
 
-                wrapper_task = asyncio.create_task(wait_and_trigger(t, tool, domain))
-                running_tasks.append(wrapper_task)
+                running_tasks.append(asyncio.create_task(wait_and_trigger(t, tool, domain)))
+
+            # Authenticated passes: only tools that can carry auth; gau/wayback unauth-only.
+            for ident in identities:
+                ident_auth = ident.model_dump()
+                for tool in domain_base_tools:
+                    if not self._tool_supports_auth(tool):
+                        continue
+                    t = asyncio.create_task(
+                        self._run_tool(session_id, investigation_id, domain, tool,
+                                       auth=ident_auth, identity_label=ident.label)
+                    )
+
+                    async def wait_and_trigger_auth(task, t_tool, d_domain):
+                        try:
+                            success = await task
+                            if success:
+                                await self._evaluate_conditional_triggers(session_id, investigation_id, d_domain, t_tool, queued_keys, running_tasks)
+                            return success
+                        except Exception as e:
+                            print(f"Task {t_tool.name} failed: {redact_text(e)}")
+                            return False
+
+                    running_tasks.append(asyncio.create_task(wait_and_trigger_auth(t, tool, domain)))
 
         # Wait until all queued tasks (including dynamically added ones) are complete
         while True:
@@ -484,24 +513,30 @@ class ReconOrchestrator:
             if selected is not None and tool.name not in selected:
                 session.tool_statuses[tool_key] = ToolStatus.SKIPPED
                 return False
-            # Only pass the override through when there is one: the base
-            # dispatch (and any test double standing in for _run_tool) is
-            # called with the four arguments it has always had.
             run_kwargs = (
                 {"extra_urls_override": extra_urls} if extra_urls is not None else {}
             )
-            recon_auth = None
-            req = self._auth.get(session_id)
-            if req:
-                recon_auth = req.dict() if hasattr(req, "dict") else req
-            t = asyncio.create_task(
-                self._run_tool(session_id, investigation_id, domain, tool, auth=recon_auth, **run_kwargs)
-            )
+            identities = self._identities_for_session(session_id)
+            legacy = self._auth.get(session_id)
+            legacy_auth = legacy.dict() if hasattr(legacy, "dict") else legacy
+
+            async def _run_one(auth=None, identity_label=None):
+                return await self._run_tool(session_id, investigation_id, domain, tool,
+                                            auth=auth, identity_label=identity_label, **run_kwargs)
+
             try:
-                success = await t
-                if success:
+                ok = await _run_one(auth=None, identity_label=None)
+                # For auth-capable tools, also run per identity so login-gated
+                # surfaces are discovered and attributed.
+                if self._tool_supports_auth(tool):
+                    for ident in identities:
+                        ok = await _run_one(auth=ident.model_dump(), identity_label=ident.label) or ok
+                elif not identities and legacy_auth and (legacy_auth.get('cookies') or legacy_auth.get('headers')):
+                    # Legacy single-auth behavior for auth-capable-like custom tools.
+                    ok = await _run_one(auth=legacy_auth, identity_label='default') or ok
+                if ok:
                     await self._evaluate_conditional_triggers(session_id, investigation_id, domain, tool, queued_keys, running_tasks)
-                return success
+                return ok
             except Exception as e:
                 print(f"Task {tool_key} failed: {redact_text(e)}")
                 return False
@@ -765,9 +800,17 @@ class ReconOrchestrator:
                     task_launch = asyncio.create_task(launch_tool(tool, domain))
                     running_tasks.append(task_launch)
 
+    def _identities_for_session(self, session_id: str) -> List[ReconIdentity]:
+        return list(self._identities.get(session_id) or [])
+
+    def _tool_supports_auth(self, tool) -> bool:
+        # gau/waybackurls are passive archive sources; no auth. Others that accept
+        # auth arg in get_command/run: katana, httpx_probe, ffuf, nuclei.
+        return tool.name in {"katana", "httpx", "ffuf", "nuclei"}
+
     async def _run_tool(self, session_id: str, investigation_id: str, domain: str, tool,
-                        extra_urls_override=None, auth: Optional[dict] = None):
-        run_key = f"{session_id}:{domain}"
+                        extra_urls_override=None, auth: Optional[dict] = None, identity_label: Optional[str] = None):
+        run_key = f"{session_id}:{domain}:{identity_label or 'unauth'}"
         if getattr(tool, "serialize_per_target", False):
             # A scanner that fans out across every discovered URL is safe once and
             # unsafe when several passes overlap. The conditional trigger schedules
@@ -787,11 +830,11 @@ class ReconOrchestrator:
             async with lock:
                 success, results = await self._run_tool_body(
                     session_id, investigation_id, domain, tool, run_key,
-                    extra_urls_override=extra_urls_override, auth=auth)
+                    extra_urls_override=extra_urls_override, auth=auth, identity_label=identity_label)
         else:
             success, results = await self._run_tool_body(
                 session_id, investigation_id, domain, tool, run_key,
-                extra_urls_override=extra_urls_override, auth=auth)
+                extra_urls_override=extra_urls_override, auth=auth, identity_label=identity_label)
 
         # The graph push happens here, not in the body: the merge into the
         # session's results has to stay inside the semaphore and the per-target
@@ -804,7 +847,7 @@ class ReconOrchestrator:
             await self._push_to_graph_safe(session_id, investigation_id, results)
         return success
 
-    def _planned_targets(self, tool, session_id: str, domain: str):
+    def _planned_targets(self, tool, session_id: str, domain: str, identity_label: Optional[str] = None):
         """The URLs an incremental pass should still cover, or None if it does not dedupe.
 
         Returns only what has not been scanned yet this session, so a rescheduler
@@ -817,7 +860,8 @@ class ReconOrchestrator:
             self._known_urls(session_id, domain, self._explicit_authority(domain))
             if getattr(tool, "accepts_extra_urls", False) else None
         )
-        already = self._scanned_urls.get(f"{session_id}:{domain}", set())
+        key = f"{session_id}:{domain}:{identity_label or 'unauth'}"
+        already = self._scanned_urls.get(key, set())
         return [u for u in tool._targets(domain, extra) if u not in already]
 
     def _merge_results(self, session_id: str, results: ToolResults):
@@ -875,7 +919,7 @@ class ReconOrchestrator:
                 acc.findings.append(finding)
 
     async def _run_tool_body(self, session_id: str, investigation_id: str, domain: str, tool,
-                             run_key: str, extra_urls_override=None, auth: Optional[dict] = None):
+                             run_key: str, extra_urls_override=None, auth: Optional[dict] = None, identity_label: Optional[str] = None):
         """Run one pass of ``tool``. Returns ``(success, results)``.
 
         ``results`` is what the caller should push to the graph (None when
@@ -885,13 +929,14 @@ class ReconOrchestrator:
         """
         session = self.sessions[session_id]
         tool_key = f"{tool.name}:{domain}"
+        label = identity_label
 
         # This pass has started, so the trigger may schedule a catch-up behind
         # it: from here on the pass itself (its RUNNING status) is what gates
         # rescheduling, not the queued marker.
         self._pending_passes.discard(f"{session_id}:{tool.name}:{domain}")
 
-        planned = self._planned_targets(tool, session_id, domain)
+        planned = self._planned_targets(tool, session_id, domain, label)
 
         # Same session, same target, nothing new to look at: the earlier run(s)
         # already covered every URL this one would scan. Re-running it burns the
@@ -921,12 +966,13 @@ class ReconOrchestrator:
 
             for attempt in range(1, max_attempts + 1):
                 timestamp = datetime.utcnow().strftime("%H:%M:%S")
+                who = f" identity={label}" if label else ""
                 if attempt == 1:
                     session.tool_statuses[tool_key] = ToolStatus.RUNNING
-                    session.logs.append(f"[{timestamp}] Starting {tool.name} on {domain} (Attempt {attempt}/{max_attempts})")
+                    session.logs.append(f"[{timestamp}] Starting {tool.name} on {domain}{who} (Attempt {attempt}/{max_attempts})")
                 else:
                     session.tool_statuses[tool_key] = ToolStatus.RETRYING
-                    session.logs.append(f"[{timestamp}] Retrying {tool.name} on {domain} (Attempt {attempt}/{max_attempts})")
+                    session.logs.append(f"[{timestamp}] Retrying {tool.name} on {domain}{who} (Attempt {attempt}/{max_attempts})")
 
                 try:
                     # Hand the tool the endpoints discovered so far on this
@@ -954,6 +1000,11 @@ class ReconOrchestrator:
                             auth=auth)
                     else:
                         results = await tool.run(domain, auth=auth)
+                    # Stamp discovered endpoints with the identity that produced them.
+                    if label:
+                        for ep in results.endpoints:
+                            if not ep.identity_label:
+                                ep.identity_label = label
 
                     # How the container exited decides what this attempt means.
                     # A deadline stop kept the partial output and will hit the
@@ -990,7 +1041,8 @@ class ReconOrchestrator:
                         )
 
                     if planned:
-                        self._scanned_urls.setdefault(run_key, set()).update(planned)
+                        key = f"{session_id}:{domain}:{label or 'unauth'}"
+                        self._scanned_urls.setdefault(key, set()).update(planned)
 
                     final_results = results
                     if oom_killed:
@@ -1733,17 +1785,21 @@ class ReconOrchestrator:
         # the conditional triggers, which key off _aggressive_allowed.
         self._aggressive_rules[session_id] = aggressive_patterns
         self._session_tools[session_id] = selected_tools
-        raw_auth = request.auth.model_dump() if request.auth else None
-        if raw_auth and (raw_auth.get('cookies') or raw_auth.get('headers')):
-            self._auth[session_id] = request.auth
-            has_auth = True
-            auth_keys = len(raw_auth.get('cookies') or {}) + len(raw_auth.get('headers') or {})
+
+        identities: List[ReconIdentity] = list(request.identities or [])
+        if not identities and request.auth and (request.auth.cookies or request.auth.headers):
+            identities = [ReconIdentity(label="default", **request.auth.model_dump())]
+        # Backward compat: keep single auth field as primary default identity.
+        if identities:
+            self._auth[session_id] = identities[0]
         else:
             self._auth[session_id] = request.auth
-            has_auth = bool(request.auth and (request.auth.cookies or request.auth.headers))
-            auth_keys = len((request.auth.cookies or {})) + len((request.auth.headers or {})) if request.auth else 0
+        self._identities[session_id] = identities
+
+        has_auth = bool(identities)
+        labels = [i.label for i in identities]
         self.sessions[session_id].logs.append(
-            f"[{datetime.utcnow().strftime('%H:%M:%S')}] Auth config received: {has_auth} ({auth_keys} field(s)); raw={bool(raw_auth and (raw_auth.get('cookies') or raw_auth.get('headers')))}."
+            f"[{datetime.utcnow().strftime('%H:%M:%S')}] Auth identities received: {len(identities)} ({', '.join(labels) if labels else 'none'})."
         )
 
         # Start background task with normalized domains

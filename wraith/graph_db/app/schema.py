@@ -148,6 +148,7 @@ class EndpointBase(BaseModel):
     url: str
     method: str
     source_tool: Optional[str] = None
+    identity_label: Optional[str] = None
 
 class EndpointCreate(EndpointBase):
     pass

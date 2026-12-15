@@ -288,13 +288,22 @@ class Neo4jRepository:
         query = """
         MATCH (h:Host {id: $host_id})
         MERGE (e:Endpoint {id: $e_id})
-        ON CREATE SET e.url = $url, e.method = $method, e.first_seen = $now, e.source_tool = $source_tool
-        ON MATCH SET e.source_tool = $source_tool
+        ON CREATE SET e.url = $url, e.method = $method, e.first_seen = $now,
+                      e.source_tool = $source_tool, e.identity_label = $identity_label,
+                      e.identity_labels = CASE WHEN $identity_label IS NULL THEN [] ELSE [$identity_label] END
+        ON MATCH SET e.source_tool = $source_tool,
+                     e.identity_label = coalesce(e.identity_label, $identity_label),
+                     e.identity_labels = CASE
+                         WHEN $identity_label IS NULL THEN coalesce(e.identity_labels, [])
+                         WHEN $identity_label IN coalesce(e.identity_labels, []) THEN coalesce(e.identity_labels, [])
+                         ELSE coalesce(e.identity_labels, []) + $identity_label
+                     END
         MERGE (h)-[:HAS_ENDPOINT]->(e)
         RETURN e
         """
         result = await self.session.run(query, host_id=host_id, e_id=e_id, url=endpoint.url,
-                                      method=endpoint.method, now=now, source_tool=endpoint.source_tool)
+                                      method=endpoint.method, now=now, source_tool=endpoint.source_tool,
+                                      identity_label=endpoint.identity_label)
         record = _require_parent(await result.single(), "Host", host_id)
         return Endpoint(**record["e"])
 

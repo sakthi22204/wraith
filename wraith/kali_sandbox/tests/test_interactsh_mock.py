@@ -106,8 +106,10 @@ def test_interactsh_register_poll_decrypt_lifecycle(mock_interactsh, monkeypatch
         REDIS_URL="",
         GATE_SECRET=getattr(harness_mod.settings, "GATE_SECRET", ""),
         DATABASE_URL=getattr(harness_mod.settings, "DATABASE_URL", ""),
+        OOB_ENABLED=True,
         OOB_CALLBACK_HOST="127.0.0.1", OOB_CALLBACK_PORT=8091, OOB_DNS_PORT=0, OOB_MAX_WAIT_SECONDS=1.0,
-        INTERACTSH_SERVER_URL=mock_interactsh.url, INTERACTSH_AUTH_TOKEN="",
+        INTERACTSH_URL=mock_interactsh.url, INTERACTSH_SERVER_URL=mock_interactsh.url, INTERACTSH_AUTH_TOKEN="",
+        INTERACTSH_DOMAIN="",
         SMTP_CAPTURE_HOST="127.0.0.1", SMTP_CAPTURE_PORT=0, SMTP_ALLOWED_RECIPIENT_DOMAINS=".invalid",
     ))
     harness_mod._oob_memory={}; harness_mod._oob_tokens={}; harness_mod._oob_expiry={}; harness_mod._interactsh_sessions={}

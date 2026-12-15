@@ -19,11 +19,31 @@ class AuthConfig(BaseModel):
     csrf_token_field: Optional[str] = None
     csrf_header_name: Optional[str] = None
 
+
+class ReconIdentity(AuthConfig):
+    """One authenticated principal for recon. Label is persisted with endpoints."""
+    label: str = "default"
+
+    def redacted(self) -> "ReconIdentity":
+        """Return a copy safe for logs/storage metadata (secrets removed, label kept)."""
+        return ReconIdentity(
+            label=self.label,
+            headers={},
+            cookies={},
+            csrf_token_url=self.csrf_token_url,
+            csrf_token_field=self.csrf_token_field,
+            csrf_header_name=self.csrf_header_name,
+        )
+
 class ReconRequest(BaseModel):
     investigation_id: str = Field(..., validation_alias=AliasChoices("investigation_id", "program_id"))
     domains: List[str]
     tools: Optional[List[str]] = None
+    # Backward-compatible single auth; treated as identity label "default".
     auth: Optional[AuthConfig] = None
+    # Multi-identity recon (e.g. user_a, user_b, admin). Runs unauth pass first,
+    # then one pass per identity for auth-capable tools.
+    identities: List[ReconIdentity] = Field(default_factory=list)
 
 class HostResult(BaseModel):
     value: str
@@ -49,6 +69,8 @@ class EndpointResult(BaseModel):
     method: str
     source_tool: str
     parameters: List[ParameterResult] = Field(default_factory=list)
+    # Which authenticated identity discovered this endpoint; None means unauth.
+    identity_label: Optional[str] = None
 
 class FindingResult(BaseModel):
     """A vulnerability match a scanner reported at an endpoint.

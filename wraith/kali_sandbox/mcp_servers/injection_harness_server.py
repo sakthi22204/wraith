@@ -7,7 +7,6 @@ import os
 import re
 import secrets
 import time
-import uuid
 from collections import deque
 from typing import Any, Dict, List, Optional
 from urllib.parse import urljoin, urlparse
@@ -15,17 +14,10 @@ from urllib.parse import urljoin, urlparse
 import httpx
 from fastapi.responses import JSONResponse
 
+from .common import oob_client
 from .common.base_server import BaseSecurityServer
 from .common.redaction import redact_headers, redact_text, redact_url
 from .config import settings
-
-try:
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import padding as asym_padding
-    from cryptography.hazmat.primitives.asymmetric import rsa
-    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-except Exception:  # pragma: no cover - optional in slim test envs
-    hashes = serialization = asym_padding = rsa = Cipher = algorithms = modes = None
 
 try:
     from playwright.async_api import async_playwright
@@ -205,190 +197,41 @@ def dns_callback_hint(token: str) -> str:
 
 
 def _interactsh_crypto_available() -> bool:
-    return all(x is not None for x in (rsa, serialization, asym_padding, hashes, Cipher, algorithms, modes))
-
-
-def _env_test_interactsh_session():
-    # Tests monkeypatch harness_mod._interactsh_session; keep backward compat by
-    # honoring an attribute named _test_interactsh_session_override if present.
-    return globals().get("_test_interactsh_session_override")
+    return oob_client.crypto_available()
 
 
 def _normalize_correlation_id(value: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", str(value or "").lower())
+    return oob_client.normalize_correlation_id(value)
 
 
 def _interactsh_new_session(server_url: str, auth_token: str = "") -> dict:
-    base = (server_url or "").rstrip("/")
-    if not base:
-        return {}
-    if not _interactsh_crypto_available():
-        return {"error": "interactsh crypto unavailable: cryptography package required"}
-    try:
-        private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        pub = private_key.public_key().public_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PublicFormat.SubjectPublicKeyInfo,
-        )
-        # Interactsh expects base64-encoded DER/PEM public key material in JSON payloads.
-        pub_b64 = base64.b64encode(pub).decode("ascii")
-        correlation_id = _normalize_correlation_id(uuid.uuid4().hex[:20])
-        secret = secrets.token_urlsafe(24)
-        return {
-            "server_url": base,
-            "correlation_id": correlation_id,
-            "secret": secret,
-            "private_key": private_key,
-            "public_key_b64": pub_b64,
-            "token": auth_token or "",
-            "expires": _now() + 3600,
-        }
-    except Exception as exc:
-        return {"error": redact_text(f"interactsh keygen error: {type(exc).__name__}: {exc}")}
+    return oob_client.new_session(server_url, auth_token)
 
 
 async def _interactsh_register(session: dict) -> dict:
-    base = str(session.get("server_url") or "").rstrip("/")
-    if not base:
-        return {"error": "interactsh server URL missing"}
-    headers = {"Content-Type": "application/json"}
-    if session.get("token"):
-        headers["Authorization"] = str(session["token"])
-    payload = {
-        "public-key": session.get("public_key_b64", ""),
-        "secret-key": session.get("secret", ""),
-        "correlation-id": session.get("correlation_id", ""),
-    }
-    try:
-        async with httpx.AsyncClient(timeout=10.0, verify=True) as client:
-            resp = await client.post(f"{base}/register", json=payload, headers=headers)
-            if resp.status_code >= 400:
-                return {"error": f"interactsh register failed: {resp.status_code}"}
-            data = resp.json() if resp.content else {}
-    except Exception as exc:
-        return {"error": redact_text(f"interactsh register error: {type(exc).__name__}: {exc}")}
-    # Preserve local key material; server may echo/rotate metadata.
-    session["correlation_id"] = _normalize_correlation_id(data.get("correlation-id") or data.get("correlation_id") or session.get("correlation_id"))
-    if data.get("secret-key") or data.get("secret_key"):
-        session["secret"] = str(data.get("secret-key") or data.get("secret_key"))
-    session["registered"] = True
-    session["expires"] = _now() + 3600
-    return session
+    return await oob_client.register(session)
 
 
 async def _interactsh_session(server_url: str, auth_token: str = "") -> dict:
-    base = (server_url or "").rstrip("/")
-    if not base:
-        return {}
-    async with _interactsh_lock:
-        cached = _interactsh_sessions.get(base)
-        if cached and cached.get("expires", 0) > _now() and cached.get("registered"):
-            return cached
-        session = _interactsh_new_session(base, auth_token)
-        if session.get("error"):
-            return session
-        registered = await _interactsh_register(session)
-        if registered.get("error"):
-            return registered
-        _interactsh_sessions[base] = registered
-        return registered
+    return await oob_client.session(server_url, auth_token)
 
 
+# oob_probe compares the (possibly test-patched) module global against this
+# original so a test can inject its own session factory.
 _INTERACTSH_SESSION_ORIG = _interactsh_session
 
 
-def _b64d_loose(value: str) -> bytes:
-    raw = str(value or "").strip()
-    raw += "=" * ((4 - len(raw) % 4) % 4)
-    try:
-        return base64.b64decode(raw, validate=False)
-    except Exception:
-        try:
-            return base64.urlsafe_b64decode(raw)
-        except Exception:
-            return b""
-
-
-def _interactsh_decrypt_item(item: Any, private_key) -> Optional[dict]:
-    if not isinstance(item, dict):
-        if isinstance(item, str):
-            return {"type": "interactsh", "raw": redact_text(_cap(item, 2048))}
-        return None
-    # Some servers/proxies may return plaintext; normalize and redact.
-    if not item.get("aes_key") and not item.get("data"):
-        redacted = _redact_structure(item)
-        redacted["type"] = redacted.get("protocol") or redacted.get("type") or "interactsh"
-        return redacted
-    if private_key is None or not _interactsh_crypto_available():
-        return {"type": "interactsh", "error": "encrypted interaction cannot be decrypted (missing key/crypto)"}
-    try:
-        enc_key_blob = _b64d_loose(item.get("aes_key", ""))
-        try:
-            aes_key = private_key.decrypt(
-                enc_key_blob,
-                asym_padding.OAEP(mgf=asym_padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
-            )
-        except Exception:
-            # Fallback for older/alternate RSA padding.
-            aes_key = private_key.decrypt(enc_key_blob, asym_padding.PKCS1v15())
-        blob = _b64d_loose(item.get("data", ""))
-        if len(blob) < 16:
-            raise ValueError("ciphertext too short")
-        iv, ct = blob[:16], blob[16:]
-        decryptor = Cipher(algorithms.AES(aes_key), modes.CFB(iv)).decryptor()
-        plain = decryptor.update(ct) + decryptor.finalize()
-        decoded = plain.decode("utf-8", errors="replace")
-        try:
-            obj = json.loads(decoded)
-            if isinstance(obj, dict):
-                obj = _redact_structure(obj)
-                obj["type"] = obj.get("protocol") or obj.get("type") or "interactsh"
-                return obj
-        except Exception:
-            pass
-        return {"type": "interactsh", "raw": redact_text(_cap(decoded, 4096))}
-    except Exception as exc:
-        return {"type": "interactsh", "error": redact_text(f"decrypt failed: {type(exc).__name__}")}
+_interactsh_decrypt_item = oob_client.decrypt_item
 
 
 async def _interactsh_deregister(session: dict) -> None:
-    base = str((session or {}).get("server_url") or "").rstrip("/")
-    corr = str((session or {}).get("correlation_id") or "")
-    secret = str((session or {}).get("secret") or "")
-    if not base or not corr or not secret:
-        return
-    headers = {}
-    if session.get("token"):
-        headers["Authorization"] = str(session["token"])
-    try:
-        async with httpx.AsyncClient(timeout=5.0, verify=True) as client:
-            await client.post(f"{base}/deregister", json={"correlation-id": corr, "secret-key": secret}, headers=headers)
-    except Exception:
-        return
+    return await oob_client.deregister(session)
 
 
-async def _interactsh_poll(server_url: str, correlation_id: str, secret: str, auth_token: str = "", private_key=None) -> List[dict]:
-    base = (server_url or "").rstrip("/")
-    if not base or not correlation_id or not secret:
-        return []
-    headers = {}
-    if auth_token:
-        headers["Authorization"] = auth_token
-    try:
-        async with httpx.AsyncClient(timeout=10.0, verify=True) as client:
-            resp = await client.get(f"{base}/poll", params={"id": correlation_id, "secret": secret}, headers=headers)
-            if resp.status_code >= 400:
-                return []
-            data = resp.json() if resp.content else {}
-    except Exception:
-        return []
-    items = data.get("data") or data.get("interactions") or []
-    out = []
-    for item in items:
-        dec = _interactsh_decrypt_item(item, private_key)
-        if dec:
-            out.append(dec)
-    return out
+async def _interactsh_poll(server_url: str, correlation_id: str, secret: str,
+                           auth_token: str = "", private_key=None) -> List[dict]:
+    return await oob_client.poll(
+        server_url, correlation_id, secret, auth_token, private_key=private_key)
 
 
 class _DNSProtocol(asyncio.DatagramProtocol):
@@ -501,9 +344,16 @@ class InjectionHarnessServer(BaseSecurityServer):
             target_url: str = "",
             oob_wait_seconds: float = 0.0,
             marker: str = "",
+            token: str = "",
+            method: str = "GET",
+            headers: Optional[dict] = None,
+            body: Any = None,
+            perform: bool = False,
         ):
             return await self.oob_probe(
-                target_url=target_url, oob_wait_seconds=oob_wait_seconds, marker=marker
+                target_url=target_url, oob_wait_seconds=oob_wait_seconds,
+                marker=marker, token=token, method=method, headers=headers,
+                body=body, perform=perform,
             )
 
         @self.mcp.tool()
@@ -1016,11 +866,32 @@ class InjectionHarnessServer(BaseSecurityServer):
             result["error"] = f"{type(exc).__name__}: {_cap(str(exc), 512)}"
         return result
 
-    async def oob_probe(self, target_url="", oob_wait_seconds=0.0, marker=""):
-        token = secrets.token_urlsafe(12)
+    async def oob_probe(self, target_url="", oob_wait_seconds=0.0, marker="",
+                        token="", method="GET", headers=None, body=None,
+                        perform=False):
+        token = str(token or "") or secrets.token_urlsafe(12)
+        if not getattr(settings, "OOB_ENABLED", False):
+            return {
+                "status": "disabled",
+                "performed": False,
+                "interacted": False,
+                "protocol": "",
+                "remote_addr": "",
+                "raw": "",
+                "token": token,
+                "callback_url": "",
+                "dns_callback": "",
+                "interactions": [],
+                "request": {},
+                "error": "OOB is disabled (set OOB_ENABLED and INTERACTSH_URL)",
+            }
         _register_token(token)
         dns_error = await _ensure_dns_listener()
-        interactsh_server = str(getattr(settings, "INTERACTSH_SERVER_URL", "") or "").strip()
+        interactsh_server = str(
+            getattr(settings, "INTERACTSH_URL", "")
+            or getattr(settings, "INTERACTSH_SERVER_URL", "")
+            or ""
+        ).strip()
         interactsh_auth = str(getattr(settings, "INTERACTSH_AUTH_TOKEN", "") or "").strip()
         interactsh = {}
         if interactsh_server:
@@ -1031,6 +902,13 @@ class InjectionHarnessServer(BaseSecurityServer):
                 interactsh = _interactsh_new_session(interactsh_server, interactsh_auth)
                 if not interactsh.get("error"):
                     interactsh = await _interactsh_register(interactsh)
+        callbacks = oob_client.callback_urls(
+            token, interactsh=interactsh,
+            domain=str(getattr(settings, "INTERACTSH_DOMAIN", "") or ""),
+            host=str(getattr(settings, "OOB_CALLBACK_HOST", "127.0.0.1")),
+            port=int(getattr(settings, "OOB_CALLBACK_PORT", 8091) or 8091),
+            dns_port=int(getattr(settings, "OOB_DNS_PORT", 5353) or 5353),
+        )
         try:
             configured_wait = float(getattr(settings, "OOB_MAX_WAIT_SECONDS", 15.0) or 15.0)
         except (TypeError, ValueError):
@@ -1040,10 +918,33 @@ class InjectionHarnessServer(BaseSecurityServer):
             wait = max(0.0, min(float(oob_wait_seconds or 0.0), max_wait))
         except (TypeError, ValueError):
             wait = 0.0
+
+        request_result = {"performed": False}
+        if perform and target_url:
+            mapping = {
+                oob_client.HTTP_PARAM: callbacks["http"],
+                oob_client.DNS_PARAM: callbacks["dns"],
+                oob_client.TOKEN_PARAM: token,
+                oob_client.BRACED_HTTP: callbacks["http"],
+                oob_client.BRACED_DNS: callbacks["dns"],
+                oob_client.BRACED_TOKEN: token,
+                "{oob}": callbacks["http"],
+                "<oob>": callbacks["http"],
+            }
+            rendered_url = oob_client.render(str(target_url), mapping)
+            rendered_headers = oob_client.render(headers or {}, mapping)
+            rendered_body = oob_client.render(body, mapping)
+            request_result = await oob_client.perform_request(
+                rendered_url, method=method, headers=rendered_headers,
+                body=rendered_body, timeout=10.0,
+            )
+            request_result["performed"] = True
+            request_result["url"] = redact_url(rendered_url)
+
+        # Poll in a loop so a callback that lands mid-window is still seen; a
+        # single poll after the sleep misses anything that arrived early.
         deadline = _now() + wait
-        while _now() < deadline:
-            await asyncio.sleep(min(0.1, max(0.0, deadline - _now())))
-        try:
+        while True:
             if interactsh.get("correlation_id") and interactsh.get("secret") and interactsh.get("private_key"):
                 ext = await _interactsh_poll(
                     interactsh_server,
@@ -1053,20 +954,23 @@ class InjectionHarnessServer(BaseSecurityServer):
                     private_key=interactsh.get("private_key"),
                 )
                 for item in ext:
-                    normalized = _normalize_oob_event(item, source="interactsh", correlation_id=str(interactsh.get("correlation_id") or ""))
+                    normalized = _normalize_oob_event(
+                        item, source="interactsh",
+                        correlation_id=str(interactsh.get("correlation_id") or ""))
                     _store_interaction(token, normalized)
-        finally:
-            if interactsh.get("correlation_id") and interactsh.get("secret"):
-                await _interactsh_deregister(interactsh)
-        interactions = [_normalize_oob_event(i, source=i.get("source", "local")) for i in _read_interactions(token)]
-        result = {
-            "interactions": interactions,
-            "callback_url": callback_url(token),
-            "dns_callback": dns_callback_hint(token),
-            "token": token,
-            "target_url": redact_url(str(target_url)) if target_url else "",
-            "status": "ok",
-        }
+            remaining = deadline - _now()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(1.0, remaining))
+        if interactsh.get("correlation_id") and interactsh.get("secret"):
+            await _interactsh_deregister(interactsh)
+
+        interactions = [
+            _normalize_oob_event(i, source=i.get("source", "local"))
+            for i in _read_interactions(token)
+        ]
+        result = oob_client.summarize(token, interactions, callbacks, request_result)
+        result["target_url"] = redact_url(str(target_url)) if target_url else ""
         if interactsh.get("correlation_id"):
             corr = interactsh.get("correlation_id")
             result["interactsh"] = {

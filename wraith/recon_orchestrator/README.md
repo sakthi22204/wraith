@@ -32,6 +32,26 @@ curl -X POST http://localhost:8002/api/v1/recon/start \
   }'
 ```
 
+### Authenticated multi-identity recon (IDOR/BOLA surface discovery)
+
+Supply one or more identities; recon runs an unauth pass, then auth-capable tools (`katana`, `httpx`, `ffuf`, `nuclei`) run once per identity. Passive archive tools (`gau`, `waybackurls`) remain unauth-only. Discovered endpoints persist `identity_label` (e.g. `user_a`, `admin`) for later differential pairing; cookies/Authorization are redacted from stored evidence/logs while labels remain.
+
+```bash
+curl -X POST http://localhost:8002/api/v1/recon/start \
+  -H "Content-Type: application/json" \
+  -d '{
+    "investigation_id": "YOUR_INVESTIGATION_ID",
+    "domains": ["app.example.com"],
+    "identities": [
+      {"label": "user_a", "cookies": {"session": "<USER_A_SESSION>"}, "headers": {"Authorization": "Bearer <USER_A_TOKEN>"}},
+      {"label": "user_b", "cookies": {"session": "<USER_B_SESSION>"}},
+      {"label": "admin",  "headers": {"Authorization": "Bearer <ADMIN_TOKEN>"}}
+    ]
+  }'
+```
+
+`auth` (single legacy object) is still accepted and treated as identity `default`.
+
 ### 2. Check Session Status
 ```bash
 curl http://localhost:8002/api/v1/recon/{session_id}/status

@@ -96,3 +96,29 @@ def test_edge_blocked_detection():
     assert edge_blocked(_cap(403, "Error code: 1020 Access denied"))
     assert edge_blocked(_cap(403, "", {"cf-mitigated": "challenge"}))
     assert edge_blocked(_cap(403, '{"error":"forbidden"}')) is None
+
+
+def test_timeout_variant_is_not_material():
+    baseline = _cap(200, "ok", {"content-type": "text/html"})
+    variant = {"status_code": None, "response_body": None, "response_headers": {}, "elapsed_ms": 40267.0,
+               "reached_target": False, "error": "timeout"}
+    result = classify_differential(baseline, variant)
+    assert result["material"] is False
+    assert result["blocked"] is True
+    assert result["inconclusive"] is True
+    assert any("timeout" in r.lower() or "did not reach" in r.lower() for r in result["blocked_reasons"])
+
+def test_429_rate_limit_is_not_material():
+    baseline = _cap(200, "ok", {"content-type": "text/html"})
+    variant = _cap(429, "<h1>429 Too Many Requests</h1>", {"content-type": "text/html", "retry-after": "30"})
+    result = classify_differential(baseline, variant)
+    assert result["material"] is False
+    assert result["blocked"] is True
+    assert any("rate-limited" in r.lower() for r in result["blocked_reasons"])
+
+def test_challenge_page_is_not_material():
+    baseline = _cap(200, "ok", {"content-type": "text/html"})
+    variant = _cap(403, "<html>Checking your browser before accessing</html>", {"content-type": "text/html"})
+    result = classify_differential(baseline, variant)
+    assert result["material"] is False
+    assert result["blocked"] is True

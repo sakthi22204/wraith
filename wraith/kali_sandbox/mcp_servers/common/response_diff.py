@@ -87,10 +87,39 @@ _EDGE_RULE_MARKERS = re.compile(
     re.IGNORECASE,
 )
 
+_RATE_LIMIT_BODY = re.compile(
+    r"(too many requests|rate limit|rate[- ]limited|slow down|"
+    r"try again later|quota exceeded|request limit exceeded|temporarily blocked)",
+    re.IGNORECASE,
+)
+
+_CHALLENGE_BODY = re.compile(
+    r"(captcha|verify you are human|are you a robot|challenge platform|"
+    r"checking your browser|just a moment|enable javascript and cookies)",
+    re.IGNORECASE,
+)
+
 
 def _status_of(capture: Dict[str, Any]) -> Optional[int]:
     status = capture.get("status_code")
     return status if isinstance(status, int) else None
+
+
+def _unreached_reason(capture: Dict[str, Any], role: str) -> Optional[str]:
+    """Transport failures/timeouts are not application responses.
+
+    A timed-out variant (status None, reached_target False) must not be scored as
+    "status changed 200 -> None" material difference: that is network/WAF tarpitting,
+    not evidence the payload changed application behavior.
+    """
+    if capture.get("reached_target") is False:
+        err = str(capture.get("error") or "target was not reached").strip()
+        return f"{role} did not reach the application ({err})"
+    status = _status_of(capture)
+    if status is None and capture.get("error"):
+        err = str(capture.get("error")).strip()
+        return f"{role} did not produce an HTTP response ({err})"
+    return None
 
 
 def _headers_of(capture: Dict[str, Any]) -> Dict[str, str]:
@@ -136,11 +165,24 @@ def edge_blocked(capture: Dict[str, Any]) -> Optional[str]:
     body = capture.get("response_body") or ""
     headers = _headers_of(capture)
     marker = _EDGE_RULE_MARKERS.search(body)
+    status = _status_of(capture)
+
+    if headers.get("cf-mitigated") == "challenge":
+        return "response is an edge/WAF challenge (cf-mitigated: challenge)"
+    if _CHALLENGE_BODY.search(body):
+        return "response is an anti-bot challenge page (captcha/challenge)"
+
+    if status == 429 or (status in (403, 503) and _RATE_LIMIT_BODY.search(body)):
+        retry_after = headers.get("retry-after")
+        detail = f", retry-after={retry_after}" if retry_after else ""
+        return f"response is rate-limited ({status or '429'}{detail})"
+
     if marker or _WAF_BLOCK_BODY.search(body):
         detail = marker.group(0).strip() if marker else "edge block page"
         return f"response is an edge/WAF block page ({detail})"
-    if headers.get("cf-mitigated") == "challenge":
-        return "response is an edge/WAF challenge (cf-mitigated: challenge)"
+
+    if status in (406, 418):
+        return f"response is an edge rejection ({status})"
     return None
 
 # Volatile substrings that change on every response even when nothing about the
@@ -371,8 +413,8 @@ def classify_differential(baseline: Dict[str, Any], variant: Dict[str, Any]) -> 
     is the defense operating correctly, and scoring it material hands back a
     confirmed SQL injection for a site that blocked the injection.
     """
-    baseline_blocked = baseline_never_reached_app(baseline)
-    variant_blocked = edge_blocked(variant)
+    baseline_blocked = baseline_never_reached_app(baseline) or _unreached_reason(baseline, "baseline")
+    variant_blocked = edge_blocked(variant) or _unreached_reason(variant, "variant")
 
     if baseline_blocked or variant_blocked:
         reasons = [r for r in (baseline_blocked, variant_blocked) if r]

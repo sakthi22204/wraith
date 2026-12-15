@@ -111,7 +111,8 @@ class GraphClient:
             json={
                 "url": endpoint.url,
                 "method": endpoint.method,
-                "source_tool": endpoint.source_tool
+                "source_tool": endpoint.source_tool,
+                "identity_label": endpoint.identity_label,
             }
         )
         response.raise_for_status()

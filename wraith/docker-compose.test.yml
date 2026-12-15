@@ -12,6 +12,9 @@ services:
     environment:
       # Tests assert the gated design; force the unsafe full-access override off.
       - WRAITH_FULL_TOOL_ACCESS=false
+      - OOB_ENABLED=true
+      - INTERACTSH_URL=
+      - INTERACTSH_DOMAIN=
     volumes:
       - ./active_exploit_runner/app:/app/app
       - ./active_exploit_runner/tests:/app/tests
@@ -69,6 +72,14 @@ services:
   kali_sandbox:
     environment:
       - WRAITH_FULL_TOOL_ACCESS=false
+      # Enable the OOB harness for integration tests (local callback path). No
+      # interactsh service is required; callback URLs point at this container.
+      - OOB_ENABLED=true
+      - OOB_CALLBACK_HOST=kali_sandbox
+      - OOB_CALLBACK_PORT=8000
+      - INTERACTSH_URL=
+      - INTERACTSH_SERVER_URL=
+      - INTERACTSH_DOMAIN=
     volumes:
       - ./kali_sandbox/mcp_servers:/app/mcp_servers
       - ./kali_sandbox/tests:/app/tests
