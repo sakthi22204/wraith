@@ -2,6 +2,7 @@ import json
 from typing import List
 from .base import ReconTool, host_from_domain
 from ..schemas import ToolResults, EndpointResult
+from ..secret_liveness import grade_trufflehog_payload, format_verdict
 
 class TrufflehogTool(ReconTool):
     # Slow fan-out tool: needs more than the global TOOL_TIMEOUT budget.
@@ -94,6 +95,14 @@ class TrufflehogTool(ReconTool):
                     " location={}".format(location) if location else "",
                 )
             )
+            # Safe live-validation: uses Raw transiently, never stores it.
+            try:
+                verdict = grade_trufflehog_payload(payload)
+                results.notes.append("trufflehog liveness: " + format_verdict(verdict))
+            except Exception:
+                results.notes.append(
+                    "trufflehog liveness: provider={} status=INCONCLUSIVE secret=[REDACTED] reason=grader-error".format(detector)
+                )
 
             url = self._http_url(payload)
             if url and url not in seen:

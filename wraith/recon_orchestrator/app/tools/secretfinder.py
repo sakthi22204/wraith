@@ -86,5 +86,12 @@ class SecretfinderTool(ReconTool):
             # says what to go and look for; fetching the URL is the
             # confirmation step.
             results.notes.append(f"{self.name}: '{name}' exposed in {current_url}")
+            # Safe liveness: secretfinder intentionally discards values, so no
+            # live check is possible without re-exposing the secret. Record an
+            # explicit inconclusive verdict (redacted; no secret material).
+            results.notes.append(
+                f"{self.name} liveness: provider={name} status=INCONCLUSIVE check=none "
+                "secret=[REDACTED] reason=secret value not available for safe live validation (by design)"
+            )
 
         return results
