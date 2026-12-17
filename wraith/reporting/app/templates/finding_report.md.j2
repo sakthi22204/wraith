@@ -101,7 +101,27 @@ was found, or nothing was looked at. This section says which.
 {{ f.affected_asset }}
 
 ### Steps to Reproduce
+{% if f.repro_steps %}
+{% for step in f.repro_steps %}
+{{ loop.index }}. {{ step }}
+{% endfor %}
+{% else %}
 {{ f.steps_to_reproduce }}
+{% endif %}
+
+{% if f.poc_request %}
+**Captured request**
+```http
+{{ f.poc_request }}
+```
+{% endif %}
+
+{% if f.replay_curl %}
+**Replay (curl)**
+```bash
+{{ f.replay_curl }}
+```
+{% endif %}
 
 ### Expected vs. Actual
 - **Expected:** {{ f.expected_result or 'Not yet validated by an executed request.' }}
@@ -117,6 +137,20 @@ was found, or nothing was looked at. This section says which.
 ```
 {{ f.evidence }}
 ```
+
+{% if f.poc_script %}
+**PoC script**
+```bash
+{{ f.poc_script }}
+```
+{% endif %}
+
+{% if f.video_capture_script %}
+**Video capture script (for platforms requiring video proof)**
+```bash
+{{ f.video_capture_script }}
+```
+{% endif %}
 
 ### Discovery Metadata
 - **Timestamp:** {{ f.discovery_metadata.timestamp }}

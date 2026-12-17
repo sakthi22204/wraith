@@ -2,6 +2,7 @@ import base64
 import mimetypes
 import os
 import re
+import shlex
 from datetime import datetime
 from typing import List, Dict, Any, Optional
 from urllib.parse import parse_qs, urlsplit
@@ -277,6 +278,153 @@ def _endpoints_from_evidence(finding: Dict[str, Any], affected_asset: str) -> Li
     if not out and affected_asset and affected_asset != "Unknown Asset":
         out.append(affected_asset)
     return out
+
+
+def _parse_http_request(poc_request: Any) -> Optional[Dict[str, Any]]:
+    """Parse a captured HTTP request into method/url/headers/body.
+
+    Only the captured request is used; no guessed URLs or headers are invented.
+    Returns None when the request cannot be parsed deterministically.
+    """
+    text = str(poc_request or "").replace("\r\n", "\n").strip()
+    if not text:
+        return None
+    lines = text.split("\n")
+    match = re.match(r"^([A-Z]+)\s+(\S+)(?:\s+HTTP/\d(?:\.\d)?)?$", lines[0].strip())
+    if not match:
+        return None
+    method = match.group(1).upper()
+    target = match.group(2).strip()
+    headers: List[tuple[str, str]] = []
+    body_lines: List[str] = []
+    in_body = False
+    for line in lines[1:]:
+        if in_body:
+            body_lines.append(line)
+            continue
+        if line == "":
+            in_body = True
+            continue
+        if ":" in line:
+            name, value = line.split(":", 1)
+            headers.append((name.strip(), value.strip()))
+    body = "\n".join(body_lines).rstrip("\n")
+    if target.startswith("http://") or target.startswith("https://"):
+        url = target
+    else:
+        host = ""
+        for name, value in headers:
+            if name.lower() == "host":
+                host = value
+                break
+        if not host:
+            return None
+        scheme = "http"
+        for name, value in headers:
+            if name.lower() == "x-forwarded-proto":
+                scheme = value.lower() or scheme
+                break
+        if ":" in host:
+            _, port = host.rsplit(":", 1)
+            if port == "443":
+                scheme = "https"
+
+        if host.startswith("http://") or host.startswith("https://"):
+            url = host.rstrip("/") + target
+        else:
+            url = f"{scheme}://{host}{target}"
+    return {"method": method, "url": url, "headers": headers, "body": body}
+
+
+def _build_replay_curl(poc_request: Any) -> Optional[str]:
+    parsed = _parse_http_request(poc_request)
+    if not parsed:
+        return None
+    parts: List[str] = ["curl", "-i", "-sS", "-X", parsed["method"], shlex.quote(parsed["url"])]
+    skip = {"host", "content-length"}
+    for name, value in parsed["headers"]:
+        if name.lower() in skip:
+            continue
+        parts.extend(["-H", shlex.quote(f"{name}: {value}")])
+    if parsed["body"]:
+        parts.extend(["--data-binary", shlex.quote(parsed["body"])])
+    return " ".join(parts)
+
+
+def _build_repro_steps(finding: Dict[str, Any], replay_curl: Optional[str]) -> List[str]:
+    affected = finding.get("affected_asset") or "the affected asset"
+    expected = finding.get("expected_result") or "The application rejects or neutralizes the input."
+    actual = finding.get("actual_result") or "Observe the captured response."
+    steps = [
+        f"Target the affected asset: {affected}.",
+        "Use a clean session and do not reuse cookies/tokens from a previous run; replace any [REDACTED] values with authorized test credentials.",
+    ]
+    if replay_curl:
+        steps.append(f"Replay the captured request: {replay_curl}")
+    else:
+        steps.append("Replay the captured HTTP request exactly as shown in the PoC request.")
+    steps.extend([
+        f"Confirm the expected result: {expected}",
+        f"Confirm the actual result matches evidence: {actual}",
+        "Save the full HTTP request/response and a screen recording of the replay as proof.",
+    ])
+    return steps
+
+
+def _build_poc_script(report: Dict[str, Any], replay_curl: Optional[str]) -> Optional[str]:
+    if not replay_curl:
+        return None
+    expected = str(report.get("expected_result") or "").replace('"', '\\"')
+    title = str(report.get("title") or "finding").replace('"', '\\"')
+    return "\n".join([
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        f"# PoC replay for: {title}",
+        "# Review/redact secrets before sharing. Replace [REDACTED] values with authorized test inputs.",
+        f"EXPECTED={shlex.quote(report.get('expected_result') or '')}",
+        "RESPONSE_FILE=\"${RESPONSE_FILE:-poc_response.txt}\"",
+        replay_curl + " | tee \"$RESPONSE_FILE\"",
+        "echo",
+        "echo \"Expected: $EXPECTED\"",
+        "echo \"Saved response to: $RESPONSE_FILE\"",
+    ])
+
+
+def _build_video_capture_script(report: Dict[str, Any], poc_script: Optional[str], replay_curl: Optional[str]) -> Optional[str]:
+    if not replay_curl or not poc_script:
+        return None
+    title = str(report.get("title") or "finding").replace("'", "'\"'\"'")
+    return "\n".join([
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        f"# Video evidence capture for: {title}",
+        "# Records a terminal replay for platforms requiring video proof (e.g. 7shifts).",
+        "# Requires one of: asciinema, script, or ffmpeg.",
+        "OUT=\"${OUT:-poc_repro}\"",
+        "POC=\"${POC:-./poc_repro.sh}\"",
+        "cat > \"$POC\" <<'POC'",
+        poc_script,
+        "POC",
+        "chmod +x \"$POC\"",
+        "if command -v asciinema >/dev/null 2>&1; then",
+        "  asciinema rec \"${OUT}.cast\" -c \"$POC\"",
+        "  echo \"Saved terminal recording: ${OUT}.cast\"",
+        "elif command -v script >/dev/null 2>&1; then",
+        "  script -q -c \"$POC\" \"${OUT}.typescript\"",
+        "  echo \"Saved terminal recording: ${OUT}.typescript\"",
+        "elif command -v ffmpeg >/dev/null 2>&1; then",
+        "  echo \"Run this in a visible terminal; ffmpeg will capture the display.\"",
+        "  ffmpeg -y -f x11grab -video_size \"${VIDEO_SIZE:-1280x720}\" -i \"${DISPLAY:-:0.0}\" -t \"${DURATION:-60}\" \"${OUT}.mp4\" &",
+        "  FFPID=$!",
+        "  \"$POC\" || true",
+        "  sleep 2",
+        "  kill \"$FFPID\" >/dev/null 2>&1 || true",
+        "  echo \"Saved video: ${OUT}.mp4\"",
+        "else",
+        "  echo \"No recorder found (asciinema/script/ffmpeg). Run $POC manually and record the screen.\" >&2",
+        "  exit 1",
+        "fi",
+    ])
 
 
 _NON_FINDING_OPTION_TYPES = {
@@ -632,19 +780,39 @@ class ReportGenerator:
         tool_info = await graph_db_client.get_discovering_tool(program_id, finding["id"])
         tool_name = tool_info.get("name", "security tool") if tool_info else "automated scan"
 
+        replay_curl = _build_replay_curl(poc_request) if poc_request else None
+        repro_steps = _build_repro_steps(
+            {
+                "affected_asset": affected_asset,
+                "expected_result": expected_result,
+                "actual_result": actual_result,
+            },
+            replay_curl,
+        ) if poc_request else []
+        poc_script = _build_poc_script(
+            {
+                "title": finding.get("title") or f"{vuln_type.upper()} in {affected_asset}",
+                "expected_result": expected_result,
+            },
+            replay_curl,
+        ) if poc_request else None
+        video_capture_script = _build_video_capture_script(
+            {
+                "title": finding.get("title") or f"{vuln_type.upper()} in {affected_asset}",
+            },
+            poc_script,
+            replay_curl,
+        ) if poc_request else None
+
         if is_validated:
             # The captured request IS the reproduction recipe: replaying it
             # reproduces the observation, because it is the exact traffic that
             # produced it.
-            steps = (
-                f"Replay the exact request that produced this evidence.\n\n"
-                f"1. Target: {affected_asset}\n"
-                f"2. Send the request below verbatim (method, path, headers, body).\n"
-                f"3. Compare your response against the Expected/Actual below.\n\n"
-                f"Replayed request:\n```http\n{poc_request}\n```\n\n"
-                f"Expected: {expected_result or 'see observed response'}\n"
-                f"Actual:   {actual_result or 'see observed response'}"
-            )
+            steps = "\n".join(f"{i}. {step}" for i, step in enumerate(repro_steps, start=1))
+            if poc_request:
+                steps += f"\n\nReplayed request:\n```http\n{poc_request}\n```"
+            if replay_curl:
+                steps += f"\n\nReplay as curl:\n```bash\n{replay_curl}\n```"
         else:
             steps = (
                 f"Not yet validated by an executed request. This finding is a "
@@ -654,6 +822,10 @@ class ReportGenerator:
                 f"To confirm it, send a specific request to "
                 f"{affected_asset} and check the response directly."
             )
+            replay_curl = None
+            repro_steps = []
+            poc_script = None
+            video_capture_script = None
 
         # 7. Exploit / PoC
         audit_entries = await audit_client.get_audit_entries(program_id, target=target_details.get("host") if target_details else None)
@@ -816,6 +988,21 @@ class ReportGenerator:
             {"channel": "Internal Slack Channel", "contact": "#security-remediation-q-and-a"}
         ]
 
+        gaps = evidence_gaps({
+            "validation_state": validation_state,
+            "poc_request": poc_request,
+            "poc_response": poc_response,
+            "expected_result": expected_result,
+            "actual_result": actual_result,
+            "replay_curl": replay_curl,
+            "repro_steps": repro_steps,
+            "poc_script": poc_script,
+            "video_capture_script": video_capture_script,
+        }) if validation_state == "CONFIRMED" else []
+        if zero_day_error:
+            gaps.append(zero_day_error)
+        submittable = validation_state == "CONFIRMED" and not gaps
+
         return ReportFinding(
             title=title,
             vulnerability_type=vulnerability_type,
@@ -838,6 +1025,10 @@ class ReportGenerator:
             poc_response=poc_response,
             expected_result=expected_result,
             actual_result=actual_result,
+            replay_curl=replay_curl,
+            repro_steps=repro_steps,
+            poc_script=poc_script,
+            video_capture_script=video_capture_script,
             validation_stage=validation_stage,
             validation_state=validation_state,
             submittable=submittable,

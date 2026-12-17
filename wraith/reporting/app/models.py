@@ -26,6 +26,10 @@ class ReportFinding(BaseModel):
     poc_response: Optional[str] = None
     expected_result: Optional[str] = None
     actual_result: Optional[str] = None
+    replay_curl: Optional[str] = None
+    repro_steps: List[str] = Field(default_factory=list)
+    poc_script: Optional[str] = None
+    video_capture_script: Optional[str] = None
     validation_stage: Optional[str] = None
     # CONFIRMED or UNVALIDATED. Set by the generator from the graph status and
     # the presence of a real request/response exchange, so a consumer never has

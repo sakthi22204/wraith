@@ -263,7 +263,13 @@
         {% endif %}
 
         <h3>Steps to reproduce</h3>
-        {% if f.poc_request %}
+        {% if f.repro_steps %}
+        <ol>
+            {% for step in f.repro_steps %}
+            <li>{{ step }}</li>
+            {% endfor %}
+        </ol>
+        {% elif f.poc_request %}
         <ol>
             <li>Authenticate to the target and establish a session authorised for the affected endpoint.</li>
             <li>Send the captured request below exactly as shown, including method, path, headers, and body. If the finding depends on a prior state change, perform that action first as described in the Summary.</li>
@@ -272,6 +278,16 @@
         <div class="evidence">{{ f.poc_request }}</div>
         {% else %}
         <p>{{ f.steps_to_reproduce }}</p>
+        {% endif %}
+
+        {% if f.poc_request %}
+        <h3>Captured request</h3>
+        <div class="evidence">{{ f.poc_request }}</div>
+        {% endif %}
+
+        {% if f.replay_curl %}
+        <h3>Replay (curl)</h3>
+        <div class="evidence">{{ f.replay_curl }}</div>
         {% endif %}
 
         <h3>Expected vs actual</h3>
@@ -313,6 +329,16 @@
 
         {% if f.poc_response %}
         <div class="evidence">{{ f.poc_response }}</div>
+        {% endif %}
+
+        {% if f.poc_script %}
+        <h3>PoC script</h3>
+        <div class="evidence">{{ f.poc_script }}</div>
+        {% endif %}
+
+        {% if f.video_capture_script %}
+        <h3>Video capture script</h3>
+        <div class="evidence">{{ f.video_capture_script }}</div>
         {% endif %}
 
         <h3>Remediation</h3>

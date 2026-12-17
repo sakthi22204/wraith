@@ -23,6 +23,10 @@ EVIDENCE_FIELDS = (
     ("poc_response", "no captured response"),
     ("expected_result", "no expected result"),
     ("actual_result", "no actual result"),
+    ("replay_curl", "no replayable curl command"),
+    ("repro_steps", "no ordered reproduction steps"),
+    ("poc_script", "no PoC script"),
+    ("video_capture_script", "no video capture script"),
 )
 
 

@@ -44,16 +44,32 @@ No confirmed vulnerabilities were recorded in this assessment.
 
 ### Steps to reproduce
 
-{% if f.poc_request %}
+{% if f.repro_steps %}
+{% for step in f.repro_steps %}
+{{ loop.index }}. {{ step }}
+{% endfor %}
+{% elif f.poc_request %}
 1. Authenticate to the target and establish a session authorised for the affected endpoint.
 2. Send the captured request below exactly as shown, including method, path, headers, and body. If the finding depends on a prior state change, perform that action first as described in the Summary.
 3. Compare the response with the expected and actual result below.
+{% else %}
+{{ f.steps_to_reproduce }}
+{% endif %}
+
+{% if f.poc_request %}
+**Captured request**
 
 ```http
 {{ f.poc_request }}
 ```
-{% else %}
-{{ f.steps_to_reproduce }}
+{% endif %}
+
+{% if f.replay_curl %}
+**Replay (curl)**
+
+```bash
+{{ f.replay_curl }}
+```
 {% endif %}
 
 ### Expected vs actual
@@ -96,6 +112,22 @@ in the evidence section above are the proof of exploitation.
 
 ```http
 {{ f.poc_response }}
+```
+{% endif %}
+
+{% if f.poc_script %}
+**PoC script**
+
+```bash
+{{ f.poc_script }}
+```
+{% endif %}
+
+{% if f.video_capture_script %}
+**Video capture script (for platforms requiring video proof)**
+
+```bash
+{{ f.video_capture_script }}
 ```
 {% endif %}
 

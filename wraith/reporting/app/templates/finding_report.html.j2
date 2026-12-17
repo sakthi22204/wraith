@@ -426,16 +426,28 @@
             </div>
 
             <h3>E. Steps to Reproduce</h3>
-            {% if f.poc_request %}
+            {% if f.repro_steps %}
+            <ol>
+                {% for step in f.repro_steps %}
+                <li>{{ step }}</li>
+                {% endfor %}
+            </ol>
+            {% elif f.poc_request %}
             <ol>
                 <li>Target the asset below.</li>
                 <li>Send the request exactly as shown (method, path, headers, body).</li>
                 <li>Compare the response against the Expected / Actual behaviour.</li>
             </ol>
-            <h4>Request</h4>
-            <div class="evidence-box">{{ f.poc_request }}</div>
             {% else %}
             <div class="evidence-box">{{ f.steps_to_reproduce }}</div>
+            {% endif %}
+            {% if f.poc_request %}
+            <h4>Request</h4>
+            <div class="evidence-box">{{ f.poc_request }}</div>
+            {% endif %}
+            {% if f.replay_curl %}
+            <h4>Replay (curl)</h4>
+            <div class="evidence-box">{{ f.replay_curl }}</div>
             {% endif %}
 
             <h3>F. Expected vs. Actual</h3>
@@ -462,6 +474,14 @@
 
             <h3>J. Evidence &amp; Raw Output</h3>
             <div class="evidence-box">{{ f.evidence }}</div>
+            {% if f.poc_script %}
+            <h4>PoC script</h4>
+            <div class="evidence-box">{{ f.poc_script }}</div>
+            {% endif %}
+            {% if f.video_capture_script %}
+            <h4>Video capture script</h4>
+            <div class="evidence-box">{{ f.video_capture_script }}</div>
+            {% endif %}
 
             <div style="margin-top: 25px; font-size: 0.8rem; color: #64748b; border-top: 1px solid #f1f5f9; padding-top: 10px;">
                 <strong>Discovery Metadata:</strong> Discovered by {{ f.discovery_metadata.tool }} | Program: {{ f.discovery_metadata.program }} | Timestamp: {{ f.discovery_metadata.timestamp }}
