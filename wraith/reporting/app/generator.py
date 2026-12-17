@@ -759,14 +759,6 @@ class ReportGenerator:
         # is the strongest evidence, but a graph status set by a human counts
         # too, so this is the same test the executive summary uses.
         validation_state = "CONFIRMED" if is_confirmed(finding) else "UNVALIDATED"
-        gaps = evidence_gaps(finding) if validation_state == "CONFIRMED" else []
-        zero_day_error = zero_day_claim_error(finding)
-        if zero_day_error:
-            gaps.append(zero_day_error)
-        submittable = (
-            validation_state == "CONFIRMED"
-            and not gaps
-        )
         # Credentials and tokens are masked at capture time in the sandbox; the
         # block below is a second layer so nothing sensitive reaches a rendered
         # report even if a capture predates the redaction change.
@@ -988,6 +980,11 @@ class ReportGenerator:
             {"channel": "Internal Slack Channel", "contact": "#security-remediation-q-and-a"}
         ]
 
+        replay_curl = _redact_report_value(replay_curl, "replay_curl") if isinstance(replay_curl, str) else replay_curl
+        repro_steps = [_redact_report_value(step, "repro_steps") for step in repro_steps] if repro_steps else []
+        poc_script = _redact_report_value(poc_script, "poc_script") if isinstance(poc_script, str) else poc_script
+        video_capture_script = _redact_report_value(video_capture_script, "video_capture_script") if isinstance(video_capture_script, str) else video_capture_script
+
         gaps = evidence_gaps({
             "validation_state": validation_state,
             "poc_request": poc_request,
@@ -999,6 +996,7 @@ class ReportGenerator:
             "poc_script": poc_script,
             "video_capture_script": video_capture_script,
         }) if validation_state == "CONFIRMED" else []
+        zero_day_error = zero_day_claim_error(finding)
         if zero_day_error:
             gaps.append(zero_day_error)
         submittable = validation_state == "CONFIRMED" and not gaps
