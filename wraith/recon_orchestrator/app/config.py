@@ -41,6 +41,10 @@ class Settings(BaseSettings):
     RECON_USER_AGENT: str = ""
     RECON_REQUEST_RATE_LIMIT: int = 10
 
+    # Opt-in: extend dnsx to collect CNAME/rcode and emit dangling-CNAME takeover
+    # candidates. Default off to keep tool command byte-identical by default.
+    RECON_TAKEOVER_CHECKS: bool = False
+
     # The active runner's ROE rules are the enforcement copy of scope. Recon
     # reconciles its selection scope against them before every scan so the two
     # records cannot drift apart silently.
