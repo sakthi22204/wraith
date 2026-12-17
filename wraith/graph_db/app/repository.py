@@ -474,7 +474,8 @@ class Neo4jRepository:
                 f.steps_to_reproduce = $steps_to_reproduce, f.root_cause = $root_cause,
                 f.impact = $impact, f.remediation = $remediation,
                 f.validation_stage = $validation_stage, f.probe_principal = $probe_principal,
-                f.evidence_sources = coalesce($evidence_sources, f.evidence_sources)
+                f.evidence_sources = coalesce($evidence_sources, f.evidence_sources),
+                f.chain_id = coalesce($chain_id, f.chain_id)
             MERGE (t)-[:HAS_FINDING]->(f)
             RETURN f
             """
@@ -493,7 +494,8 @@ class Neo4jRepository:
                 f.steps_to_reproduce = $steps_to_reproduce, f.root_cause = $root_cause,
                 f.impact = $impact, f.remediation = $remediation,
                 f.validation_stage = $validation_stage, f.probe_principal = $probe_principal,
-                f.evidence_sources = coalesce($evidence_sources, f.evidence_sources)
+                f.evidence_sources = coalesce($evidence_sources, f.evidence_sources),
+                f.chain_id = coalesce($chain_id, f.chain_id)
             MERGE (t)-[:HAS_FINDING]->(f)
             RETURN f
             """
@@ -518,7 +520,8 @@ class Neo4jRepository:
                                       remediation=finding.remediation,
                                       validation_stage=finding.validation_stage,
                                       probe_principal=finding.probe_principal,
-                                      evidence_sources=finding.evidence_sources)
+                                      evidence_sources=finding.evidence_sources,
+                                      chain_id=finding.chain_id)
         record = _require_parent(await result.single(),
                                  "Endpoint" if finding.target_type.lower() == "endpoint" else "Parameter",
                                  finding.target_id)
@@ -724,9 +727,12 @@ class Neo4jRepository:
         return {"nodes": nodes, "links": links}
 
     async def get_findings_by_severity(self, investigation_id: str, min_severity: str) -> List[Finding]:
+        findings = await self.get_findings_for_investigation(investigation_id)
         severity_map = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
         min_val = severity_map.get(min_severity.lower(), 0)
+        return [f for f in findings if severity_map.get((f.severity or "info").lower(), 0) >= min_val]
 
+    async def get_findings_for_investigation(self, investigation_id: str, include_duplicates: bool = False) -> List[Finding]:
         query = """
         MATCH (i:Investigation {id: $investigation_id})-[:IN_SCOPE]->(h:Host)
         OPTIONAL MATCH (h)-[:HAS_ENDPOINT]->(e:Endpoint)-[:HAS_FINDING]->(f1:Finding)
@@ -734,16 +740,34 @@ class Neo4jRepository:
         WITH collect(f1) + collect(f2) as findings
         UNWIND findings as f
         WITH DISTINCT f
-        WHERE f IS NOT NULL AND f.status <> 'DUPLICATE'
+        WHERE f IS NOT NULL
         RETURN f
         """
         result = await self.session.run(query, investigation_id=investigation_id)
         findings = []
         async for record in result:
-            f = record["f"]
-            if severity_map.get(f["severity"].lower(), 0) >= min_val:
-                findings.append(Finding(**f))
+            finding = Finding(**record["f"])
+            if not include_duplicates and finding.status == FindingStatus.DUPLICATE:
+                continue
+            findings.append(finding)
         return findings
+
+    async def compute_finding_chains(self, investigation_id: str, persist: bool = False) -> List[Dict[str, Any]]:
+        from .chains import build_finding_chains
+
+        findings = await self.get_findings_for_investigation(investigation_id, include_duplicates=False)
+        chains = build_finding_chains([f.model_dump() for f in findings])
+        if persist:
+            for chain in chains:
+                if chain.get("status") != "CONFIRMED":
+                    continue
+                for fid in chain.get("finding_ids", []):
+                    await self.session.run(
+                        "MATCH (f:Finding {id: $finding_id}) SET f.chain_id = $chain_id",
+                        finding_id=fid,
+                        chain_id=chain["id"],
+                    )
+        return chains
 
     async def find_attack_paths(self, host_id: str) -> List[Dict[str, Any]]:
         query = """

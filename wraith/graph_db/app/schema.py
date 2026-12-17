@@ -381,6 +381,7 @@ class FindingUpdate(BaseModel):
     launder a finding into a validated state.
     """
     title: Optional[str] = None
+    chain_id: Optional[str] = None
     # Typed as the enum, not ``str``: the write path used to accept any string
     # and hand it straight to Neo4j, so a single PATCH could store a status the
     # read model's enum has no member for -- every later GET then raised a

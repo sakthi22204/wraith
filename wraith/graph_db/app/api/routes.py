@@ -130,6 +130,12 @@ async def get_investigation_graph(investigation_id: str, repo: Neo4jRepository =
 async def get_investigation_findings(investigation_id: str, min_severity: str = "info", repo: Neo4jRepository = Depends(get_repo)):
     return await repo.get_findings_by_severity(investigation_id, min_severity)
 
+
+@router.get("/investigations/{investigation_id}/chains")
+async def get_investigation_chains(investigation_id: str, persist: bool = False, repo: Neo4jRepository = Depends(get_repo)):
+    chains = await repo.compute_finding_chains(investigation_id, persist=persist)
+    return {"investigation_id": investigation_id, "chains": chains, "count": len(chains)}
+
 @router.post("/investigations/{investigation_id}/dedupe", dependencies=[Depends(require_admin_token)])
 async def deduplicate_investigation_findings(investigation_id: str, repo: Neo4jRepository = Depends(get_repo)):
     """Relabel duplicate findings as DUPLICATE, which drops them from reports.
