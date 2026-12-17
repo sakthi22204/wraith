@@ -132,7 +132,13 @@ async def get_investigation_findings(investigation_id: str, min_severity: str = 
 
 
 @router.get("/investigations/{investigation_id}/chains")
-async def get_investigation_chains(investigation_id: str, persist: bool = False, repo: Neo4jRepository = Depends(get_repo)):
+async def get_investigation_chains(investigation_id: str, repo: Neo4jRepository = Depends(get_repo)):
+    chains = await repo.compute_finding_chains(investigation_id, persist=False)
+    return {"investigation_id": investigation_id, "chains": chains, "count": len(chains)}
+
+
+@router.post("/investigations/{investigation_id}/chains/compute", dependencies=[Depends(require_admin_token)])
+async def compute_investigation_chains(investigation_id: str, persist: bool = True, repo: Neo4jRepository = Depends(get_repo)):
     chains = await repo.compute_finding_chains(investigation_id, persist=persist)
     return {"investigation_id": investigation_id, "chains": chains, "count": len(chains)}
 
