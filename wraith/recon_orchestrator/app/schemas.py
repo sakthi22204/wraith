@@ -11,6 +11,7 @@ class ToolStatus(str, Enum):
     TIMED_OUT = "timed_out"
     FAILED = "failed"
     RETRYING = "retrying"
+    CANCELLED = "cancelled"
 
 class AuthConfig(BaseModel):
     headers: Dict[str, str] = Field(default_factory=dict)

@@ -105,3 +105,32 @@ async def test_recon_status_api():
     assert response.status_code == 200
     assert response.json()["status"] == "running"
     assert response.json()["progress"] == 50.0
+
+
+@pytest.mark.asyncio
+async def test_recon_status_fallback_reports_persisted_progress():
+    from app.graph_client import graph_client
+    from app.schemas import ToolStatus
+    from httpx import ASGITransport
+
+    session_id = "graph-only-session"
+    graph_session = {
+        "id": session_id,
+        "program_id": "prog_123",
+        "status": "running",
+        "tool_results": {
+            "progress": 79.2,
+            "current_tool": "nuclei",
+            "tool_statuses": {"nuclei:app.needl.ai": ToolStatus.RUNNING.value},
+            "logs": ["nuclei started"],
+        },
+    }
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+        with patch.object(graph_client, "get_recon_session", new=AsyncMock(return_value=graph_session)):
+            response = await ac.get(f"/api/v1/recon/{session_id}/status")
+
+    assert response.status_code == 200
+    assert response.json()["progress"] == 79.2
+    assert response.json()["current_tool"] == "nuclei"
+    assert response.json()["tool_statuses"]["nuclei:app.needl.ai"] == "running"

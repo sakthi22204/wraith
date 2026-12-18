@@ -144,6 +144,10 @@ class ReconOrchestrator:
 
         self.semaphore = asyncio.Semaphore(10)  # Concurrency limit
         self.running_tasks: Dict[str, List[asyncio.Task]] = {}
+        self._session_tasks: Dict[str, asyncio.Task] = {}
+        self._session_graph_ids: Dict[str, str] = {}
+        self._finalized_sessions: set = set()
+        self._heartbeat_tasks: Dict[str, asyncio.Task] = {}
 
         # Per-session ROE aggressive permission: the ROE rule patterns under
         # which a remote target may be scanned with aggressive tools (vuln
@@ -187,21 +191,80 @@ class ReconOrchestrator:
     def _aggressive_allowed(self, session_id: str, domain: str) -> bool:
         """May aggressive tools target ``domain`` this session?
 
-        Local targets always qualify -- the platform owns those hosts. A remote
-        (real-world) target qualifies only when an ROE allow rule that covers it
-        was registered with ``allow_aggressive=True``. Every other remote target
-        keeps the hard ROE gate closed, so an allow rule is opt-in per host and
-        never blankets a whole program.
+        Local targets always qualify. For remote targets, most-specific matching
+        ROE allow rule wins (exact > tighter wildcard > broader wildcard).
         """
         if self._is_local_target(domain):
             return True
-        patterns = self._aggressive_rules.get(session_id) or []
-        if not patterns:
+        rules = self._aggressive_rules.get(session_id) or []
+        if not rules:
             return False
         norm = self.normalize_domain(host_from_domain(domain) or domain)
-        return self._scope_matches_any(norm, patterns)
+        best = None
+        best_key = None
+        for rule in rules:
+            pattern = self.normalize_domain((rule.get("pattern") or "").strip().lower())
+            if not pattern or not self._scope_matches_any(norm, [pattern]):
+                continue
+            exact = pattern == norm
+            key = (1 if exact else 0, -pattern.count("*"), len(pattern))
+            if best_key is None or key > best_key:
+                best_key = key
+                best = rule
+        return bool(best and best.get("allow_aggressive"))
 
     async def run_session(self, session_id: str, investigation_id: str, domains: List[str]):
+        self._start_heartbeat(session_id)
+        try:
+            await self._run_session_body(session_id, investigation_id, domains)
+        except asyncio.CancelledError:
+            await self._finalize_abnormal_session(session_id, "cancelled")
+            raise
+        except Exception as e:
+            print(f"Recon session {session_id} aborted: {type(e).__name__}: {redact_text(e)}")
+            await self._finalize_abnormal_session(session_id, "failed")
+            raise
+        finally:
+            self._stop_heartbeat(session_id)
+
+    async def _finalize_abnormal_session(self, session_id: str, status: str):
+        session = self.sessions.get(session_id)
+        if session is None or session_id in self._finalized_sessions:
+            return
+        if session.status not in ("accepted", "running"):
+            return
+        self._stop_heartbeat(session_id)
+        graph_session_id = self._session_graph_ids.get(session_id)
+        session.status = status
+        for key, value in list(session.tool_statuses.items()):
+            if value in (ToolStatus.WAITING, ToolStatus.PENDING, ToolStatus.RUNNING, ToolStatus.RETRYING):
+                session.tool_statuses[key] = ToolStatus.CANCELLED if status == "cancelled" else ToolStatus.FAILED
+        session.current_tool = None
+        session.progress = 100.0
+        session.logs.append(
+            f"[{datetime.utcnow().strftime('%H:%M:%S')}] Recon session ended with status: {status}."
+        )
+        await self._persist_terminal_state(session_id, session)
+        if graph_session_id:
+            try:
+                await graph_client.update_scan_session(graph_session_id, status)
+            except Exception as e:
+                print(f"Failed to update scan session status in graph_db: {type(e).__name__}: {redact_text(e)}")
+
+    def _session_tool_results(self, session_id: str) -> dict:
+        session = self.sessions.get(session_id)
+        results = self.results.get(session_id, ToolResults())
+        return {
+            "hosts_found": len(results.hosts),
+            "ports_found": len(results.ports),
+            "endpoints_found": len(results.endpoints),
+            "tool_statuses": {k: v.value for k, v in session.tool_statuses.items()} if session else {},
+            "progress": session.progress if session else 0.0,
+            "current_tool": session.current_tool if session else None,
+            "logs": session.logs if session else [],
+        }
+
+    async def _run_session_body(self, session_id: str, investigation_id: str, domains: List[str]):
         session = self.sessions[session_id]
         session.status = "running"
         session.logs.append(f"[{datetime.utcnow().strftime('%H:%M:%S')}] Automatic recon workflow started.")
@@ -216,6 +279,7 @@ class ReconOrchestrator:
         try:
             graph_session = await graph_client.create_scan_session(investigation_id)
             graph_session_id = graph_session["id"]
+            self._session_graph_ids[session_id] = graph_session_id
         except Exception as e:
             print(f"Failed to register session in graph_db for session {session_id}: {type(e).__name__}: {redact_text(e)}")
 
@@ -241,6 +305,7 @@ class ReconOrchestrator:
 
         queued_keys = set()
         running_tasks = []
+        self.running_tasks[session_id] = running_tasks
 
         # Initialize WAITING status for all self.tools on domains (test expectations)
         for domain in domains:
@@ -422,17 +487,13 @@ class ReconOrchestrator:
             except Exception as e:
                 print(f"Failed to update session status in graph_db: {type(e).__name__}: {redact_text(e)}")
 
-        # Final update to ReconSession in graph_db
+        await self._persist_terminal_state(session_id, session)
+
+    async def _persist_terminal_state(self, session_id: str, session: ReconSessionStatus):
+        self._stop_heartbeat(session_id)
+        tool_results = self._session_tool_results(session_id)
         max_attempts = 3
         delay = 2.0
-        tool_results = {
-            "hosts_found": len(self.results.get(session_id, ToolResults()).hosts),
-            "ports_found": len(self.results.get(session_id, ToolResults()).ports),
-            "endpoints_found": len(self.results.get(session_id, ToolResults()).endpoints),
-            "tool_statuses": {k: v.value for k, v in session.tool_statuses.items()},
-            "logs": session.logs
-        }
-
         for attempt in range(1, max_attempts + 1):
             try:
                 await graph_client.update_recon_session(session_id, session.status, tool_results)
@@ -444,10 +505,54 @@ class ReconOrchestrator:
                     logging.getLogger("recon_orchestrator").error(
                         f"CRITICAL ERROR: Failed to update recon session {session_id} in graph_db after {max_attempts} attempts: {type(e).__name__}: {redact_text(str(e))}"
                     )
+                    try:
+                        await graph_client.update_recon_session(session_id, session.status)
+                    except Exception as fallback_error:
+                        logging.getLogger("recon_orchestrator").error(
+                            f"CRITICAL ERROR: Failed to persist terminal status for recon session {session_id}: "
+                            f"{type(fallback_error).__name__}: {redact_text(str(fallback_error))}"
+                        )
                 else:
                     print(f"Failed to update recon session {session_id} in graph_db on attempt {attempt}/{max_attempts}: {type(e).__name__}: {redact_text(e)}. Retrying in {delay}s...")
                     await asyncio.sleep(delay)
                     delay *= 2
+        self._finalized_sessions.add(session_id)
+        self._session_tasks.pop(session_id, None)
+        self.running_tasks.pop(session_id, None)
+        self._session_graph_ids.pop(session_id, None)
+
+    async def _persist_session_snapshot(self, session_id: str):
+        session = self.sessions.get(session_id)
+        if session is None or session_id in self._finalized_sessions or session.status not in ("accepted", "running"):
+            return
+        try:
+            await graph_client.update_recon_session(session_id, "running", self._session_tool_results(session_id))
+        except Exception as e:
+            print(f"Failed to persist recon snapshot {session_id}: {type(e).__name__}: {redact_text(e)}")
+
+    async def _heartbeat_session(self, session_id: str, interval: float = 15.0):
+        try:
+            while True:
+                await asyncio.sleep(interval)
+                session = self.sessions.get(session_id)
+                if session is None or session_id in self._finalized_sessions or session.status not in ("accepted", "running"):
+                    return
+                await self._persist_session_snapshot(session_id)
+        except asyncio.CancelledError:
+            return
+        except Exception as e:
+            print(f"Heartbeat failed for {session_id}: {type(e).__name__}: {redact_text(e)}")
+
+    def _start_heartbeat(self, session_id: str):
+        task = self._heartbeat_tasks.get(session_id)
+        if task is not None and not task.done():
+            return
+        self._heartbeat_tasks[session_id] = asyncio.create_task(self._heartbeat_session(session_id))
+
+    def _stop_heartbeat(self, session_id: str):
+        task = self._heartbeat_tasks.pop(session_id, None)
+        if task is not None:
+            task.cancel()
 
     @staticmethod
     def _explicit_authority(domain: str) -> str:
@@ -1080,6 +1185,7 @@ class ReconOrchestrator:
             completed = sum(1 for s in session.tool_statuses.values()
                            if s in [ToolStatus.COMPLETED, ToolStatus.SKIPPED, ToolStatus.TIMED_OUT, ToolStatus.FAILED])
             session.progress = (completed / len(session.tool_statuses)) * 100.0
+            await self._persist_session_snapshot(session_id)
 
             return success, final_results
 
@@ -1262,13 +1368,17 @@ class ReconOrchestrator:
                         raise outcome
 
     async def cancel_session(self, session_id: str):
-        if session_id in self.running_tasks:
-            for task in self.running_tasks[session_id]:
-                task.cancel()
-            del self.running_tasks[session_id]
+        self._stop_heartbeat(session_id)
+        for task in list(self.running_tasks.get(session_id, [])):
+            task.cancel()
+        self.running_tasks.pop(session_id, None)
 
-        if session_id in self.sessions:
-            self.sessions[session_id].status = "cancelled"
+        root_task = self._session_tasks.get(session_id)
+        if root_task is not None:
+            root_task.cancel()
+
+        if session_id in self.sessions and session_id not in self._finalized_sessions:
+            await self._finalize_abnormal_session(session_id, "cancelled")
 
     def normalize_domain(self, domain: str) -> str:
         """Strip scheme and trailing slashes from domain."""
@@ -1633,6 +1743,59 @@ class ReconOrchestrator:
                 "allow_aggressive": allow_aggressive
             })
 
+    async def reconcile_stale_sessions(self):
+        try:
+            investigations = await graph_client.list_investigations()
+        except Exception as e:
+            print(f"Failed to list investigations for stale-session reconciliation: {type(e).__name__}: {redact_text(e)}")
+            return
+        for investigation in investigations:
+            investigation_id = investigation.get("id")
+            if not investigation_id:
+                continue
+            try:
+                sessions = await graph_client.list_recon_sessions(investigation_id)
+            except Exception as e:
+                print(
+                    f"Failed to list recon sessions for investigation {investigation_id}: "
+                    f"{type(e).__name__}: {redact_text(e)}"
+                )
+                continue
+            for session in sessions:
+                if session.get("status") not in ("running", "accepted"):
+                    continue
+                task = self._session_tasks.get(session.get("id"))
+                live = (
+                    session.get("id") in self.sessions
+                    and task is not None
+                    and not task.done()
+                    and self.sessions[session.get("id")].status in ("accepted", "running")
+                )
+                if not live:
+                    await self._mark_stale_graph_session(session)
+
+    async def _mark_stale_graph_session(self, session: dict):
+        session_id = session.get("id")
+        if not session_id:
+            return
+        tool_results = dict(session.get("tool_results") or {})
+        statuses = dict(tool_results.get("tool_statuses") or {})
+        for key, value in list(statuses.items()):
+            if value in ("waiting", "pending", "running", "retrying"):
+                statuses[key] = "failed"
+        tool_results["tool_statuses"] = statuses
+        tool_results["current_tool"] = None
+        logs = list(tool_results.get("logs") or [])
+        logs.append(
+            f"[{datetime.utcnow().strftime('%H:%M:%S')}] Session marked interrupted: "
+            "no active in-process worker was found."
+        )
+        tool_results["logs"] = logs
+        try:
+            await graph_client.update_recon_session(session_id, "interrupted", tool_results)
+        except Exception as e:
+            print(f"Failed to mark stale recon session {session_id}: {type(e).__name__}: {redact_text(e)}")
+
     async def start_session(self, request: ReconRequest) -> dict:
         # Validate scope before accepting
         try:
@@ -1668,14 +1831,10 @@ class ReconOrchestrator:
                 ),
             )
         roe_scope = [r.get("pattern") for r in roe_rules if r.get("pattern")]
-        # A host is aggressive-exempt only when an explicit allow rule for it
-        # also says so. Deriving the set here, from the same fetch the scope
-        # reconciliation just trusted, keeps the two in step.
+        # Store full allow rules so aggressive gating can apply most-specific precedence.
         aggressive_patterns = [
-            r.get("pattern") for r in roe_rules
-            if r.get("rule_type") == "allow"
-            and r.get("pattern")
-            and r.get("allow_aggressive") is True
+            r for r in roe_rules
+            if r.get("rule_type") == "allow" and r.get("pattern")
         ]
 
         reconciliation = reconcile(
@@ -1747,16 +1906,27 @@ class ReconOrchestrator:
                 headers=out_of_scope_headers(out_of_scope),
             )
 
-        # Check for existing running session for same investigation and exact domains
         try:
-            has_auth = bool(request.auth and (request.auth.cookies or request.auth.headers))
+            has_auth = bool(request.identities) or bool(request.auth and (request.auth.cookies or request.auth.headers))
             existing_sessions = await graph_client.list_recon_sessions(request.investigation_id)
             for s in existing_sessions:
-                if s["status"] in ["running", "accepted"] and set(s["domains"]) == set(normalized_requested):
-                    if has_auth:
-                        continue
-                    print(f"Deduplicating recon session for investigation {request.investigation_id}")
-                    return {"session_id": s["id"], "duplicate_of": s["id"]}
+                if s["status"] not in ("running", "accepted") or set(s["domains"]) != set(normalized_requested):
+                    continue
+                sid = s["id"]
+                task = self._session_tasks.get(sid)
+                live_session = (
+                    sid in self.sessions
+                    and task is not None
+                    and not task.done()
+                    and self.sessions[sid].status in ("accepted", "running")
+                )
+                if not live_session:
+                    await self._mark_stale_graph_session(s)
+                    continue
+                if has_auth:
+                    continue
+                print(f"Deduplicating recon session for investigation {request.investigation_id}")
+                return {"session_id": sid, "duplicate_of": sid}
         except Exception as e:
             print(f"Failed to check for existing sessions: {redact_text(e)}")
 
@@ -1803,7 +1973,9 @@ class ReconOrchestrator:
         )
 
         # Start background task with normalized domains
-        asyncio.create_task(self.run_session(session_id, request.investigation_id, normalized_requested))
+        task = asyncio.create_task(self.run_session(session_id, request.investigation_id, normalized_requested))
+        self._session_tasks[session_id] = task
+        task.add_done_callback(lambda _: self._session_tasks.pop(session_id, None))
 
         return {"session_id": session_id}
 

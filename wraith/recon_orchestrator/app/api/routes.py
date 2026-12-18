@@ -32,25 +32,35 @@ async def get_status(session_id: str):
     try:
         from ..graph_client import graph_client
         session = await graph_client.get_recon_session(session_id)
-        tool_results = session.get("tool_results", {}) or {}
-        tool_statuses_raw = tool_results.get("tool_statuses", {}) or {}
-        logs = tool_results.get("logs", [])
-
-        from ..schemas import ToolStatus
-        tool_statuses = {k: ToolStatus(v) for k, v in tool_statuses_raw.items()}
-
-        return ReconSessionStatus(
-            session_id=session["id"],
-            investigation_id=session.get("investigation_id") or session.get("program_id", ""),
-            status=session["status"],
-            tool_statuses=tool_statuses,
-            progress=100.0 if session["status"] != "running" else 0.0,
-            current_tool=None,
-            logs=logs
-        )
+    except HTTPException:
+        raise
     except Exception as e:
+        # Distinguish missing session from graph backend outage.
+        status_code = getattr(getattr(e, "response", None), "status_code", None)
+        if status_code == 404:
+            raise HTTPException(status_code=404, detail="Session not found")
         print(f"Fallback to graph_db failed for session {session_id}: {redact_text(e)}")
-        raise HTTPException(status_code=404, detail="Session not found")
+        raise HTTPException(status_code=503, detail="Session state unavailable")
+
+    tool_results = session.get("tool_results", {}) or {}
+    tool_statuses_raw = tool_results.get("tool_statuses", {}) or {}
+    logs = tool_results.get("logs", [])
+
+    from ..schemas import ToolStatus
+    tool_statuses = {k: ToolStatus(v) for k, v in tool_statuses_raw.items()}
+
+    return ReconSessionStatus(
+        session_id=session["id"],
+        investigation_id=session.get("investigation_id") or session.get("program_id", ""),
+        status=session["status"],
+        tool_statuses=tool_statuses,
+        progress=float(tool_results.get(
+            "progress",
+            100.0 if session["status"] not in ("running", "accepted") else 0.0,
+        )),
+        current_tool=tool_results.get("current_tool"),
+        logs=logs
+    )
 
 @router.get("/sessions", response_model=List[dict])
 async def list_sessions(investigation_id: Optional[str] = None, program_id: Optional[str] = None):
@@ -78,8 +88,39 @@ async def get_results(session_id: str):
 
 @router.post("/{session_id}/cancel", dependencies=[Depends(require_admin_token)])
 async def cancel_recon(session_id: str):
-    if session_id not in orchestrator.sessions:
-        raise HTTPException(status_code=404, detail="Session not found")
+    if session_id in orchestrator.sessions:
+        await orchestrator.cancel_session(session_id)
+        return {"status": "cancelled"}
 
-    await orchestrator.cancel_session(session_id)
+    # Graph-only/orphaned session: mark terminal so UI/ops can recover.
+    try:
+        from ..graph_client import graph_client
+        session = await graph_client.get_recon_session(session_id)
+    except Exception as e:
+        status_code = getattr(getattr(e, "response", None), "status_code", None)
+        if status_code == 404:
+            raise HTTPException(status_code=404, detail="Session not found")
+        raise HTTPException(status_code=503, detail="Session state unavailable")
+
+    current = (session or {}).get("status")
+    if current in ("completed", "failed", "partial", "interrupted", "cancelled"):
+        return {"status": current}
+
+    tool_results = (session or {}).get("tool_results", {}) or {}
+    tool_results["current_tool"] = None
+    statuses = tool_results.get("tool_statuses")
+    if isinstance(statuses, dict):
+        for k, v in list(statuses.items()):
+            if v in ("waiting", "pending", "running", "retrying"):
+                statuses[k] = "cancelled"
+    logs = tool_results.get("logs")
+    if not isinstance(logs, list):
+        logs = []
+        tool_results["logs"] = logs
+    logs.append("Cancelled by operator (orphaned session; no in-memory worker).")
+    try:
+        from ..graph_client import graph_client
+        await graph_client.update_recon_session(session_id, "cancelled", tool_results)
+    except Exception:
+        raise HTTPException(status_code=503, detail="Session state unavailable")
     return {"status": "cancelled"}

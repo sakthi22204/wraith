@@ -244,7 +244,8 @@ async def test_start_session_without_roe_opt_in_keeps_aggressive_closed(
         ReconRequest(investigation_id="p1", domains=["rpc.testnet.arc.io"])
     )
     sid = result["session_id"]
-    assert orch._aggressive_rules.get(sid) == []
+    rules = orch._aggressive_rules.get(sid) or []
+    assert not any(r.get("allow_aggressive") for r in rules)
     # Local targets are exempt by construction; a remote one is not.
     assert orch._aggressive_allowed(sid, "rpc.testnet.arc.io") is False
 

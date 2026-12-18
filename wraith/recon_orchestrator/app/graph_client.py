@@ -68,6 +68,11 @@ class GraphClient:
         response.raise_for_status()
         return response.json()
 
+    async def list_investigations(self):
+        response = await self._client.get("/investigations")
+        response.raise_for_status()
+        return response.json()
+
     async def get_program_scope(self, program_id: str):
         data = await self.get_investigation(program_id)
         return data.get("scope_domains", [])
